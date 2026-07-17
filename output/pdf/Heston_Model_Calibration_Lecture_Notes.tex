@@ -1,0 +1,3627 @@
+\documentclass[11pt,a4paper]{report}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\IfFileExists{microtype.sty}{\usepackage{microtype}}{}
+\usepackage[margin=25mm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,bm}
+\usepackage{booktabs,longtable,array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\definecolor{LectureNavy}{HTML}{12395A}
+\definecolor{LectureTeal}{HTML}{167F7A}
+
+\hypersetup{
+  pdftitle={Heston Model Calibration: Self-Contained Lecture Notes},
+  pdfauthor={Dr. Muhammad Shoaib},
+  colorlinks=true,
+  linkcolor=LectureNavy,
+  citecolor=LectureNavy,
+  urlcolor=LectureTeal
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.55em}
+\setlength{\emergencystretch}{3em}
+\renewcommand{\arraystretch}{1.15}
+
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Q}{\mathbb{Q}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\Corr}{\operatorname{Corr}}
+\newcommand{\RePart}{\operatorname{Re}}
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\iu}{\mathrm{i}u}
+\newcommand{\one}{\mathbf{1}}
+
+\newenvironment{definitionbox}
+  {\begin{quote}\small\textbf{Definition.}\ }
+  {\end{quote}}
+\newenvironment{interpretationbox}
+  {\begin{quote}\small\textbf{Interpretation.}\ }
+  {\end{quote}}
+\newenvironment{warningbox}
+  {\begin{quote}\small\textbf{Important caution.}\ }
+  {\end{quote}}
+\newenvironment{examplebox}
+  {\begin{quote}\small\textbf{Worked example.}\ }
+  {\end{quote}}
+\newenvironment{derivationbox}
+  {\begin{quote}\small\textbf{Derivation.}\ }
+  {\end{quote}}
+\newenvironment{checkpointbox}
+  {\begin{quote}\small\textbf{Checkpoint.}\ }
+  {\end{quote}}
+\newenvironment{summarybox}
+  {\begin{quote}\small\textbf{Chapter summary.}\ }
+  {\end{quote}}
+
+\title{\textbf{Heston Model Calibration}\\
+\large Self-Contained Lecture Notes for Mathematics Graduates}
+\author{Dr. Muhammad Shoaib}
+\date{July 2026}
+
+\begin{document}
+\hypersetup{pageanchor=false}
+\pagenumbering{roman}
+\maketitle
+
+\begin{abstract}
+These notes develop Heston stochastic-volatility calibration from first
+principles for a reader who has completed a BSc in Mathematics but has not
+studied quantitative finance. It explains the financial contracts, probability
+model, stochastic calculus, characteristic function, Fourier pricing formula,
+Black--Scholes implied volatility, numerical quadrature and nonlinear
+least-squares calibration used in the workflow. Every important symbol is
+defined before use. Derivations are accompanied by dimension checks, numerical
+examples, implementation guidance and model-risk warnings.
+
+One convention is maintained throughout: the implemented Heston characteristic
+function is the characteristic function of the log forward return, not of the
+full log-price. This removes a common source of missing drift and discount
+factors. The notes also distinguish validation of internal consistency from
+validation against an independent pricing reference. The aim is not to claim
+that Heston is a complete description of option markets, but to show how to
+construct, calibrate and challenge the model responsibly.
+\end{abstract}
+
+\tableofcontents
+\clearpage
+\pagenumbering{arabic}
+\hypersetup{pageanchor=true}
+
+\chapter{The calibration problem and its financial foundations}
+
+\section{What problem are we solving?}
+
+An option market contains many contracts on the same underlying asset. They
+differ by strike price and maturity. A pricing model should explain these
+prices with one coherent set of assumptions. Calibration reverses the usual
+pricing question:
+
+\begin{center}
+model parameters $\longrightarrow$ option prices
+\qquad becomes \qquad
+observed option prices $\longrightarrow$ fitted model parameters.
+\end{center}
+
+The Heston model assumes that the asset's instantaneous variance is itself
+random. Its five principal parameters control the current variance, long-run
+variance, rate of mean reversion, volatility of variance and correlation
+between price and variance shocks. Calibration chooses these five values so
+that model prices, or model-implied volatilities, are close to market quotes.
+
+This apparently simple task contains four distinct mathematical problems:
+
+\begin{enumerate}
+  \item specify a risk-neutral stochastic model for the asset and its variance;
+  \item derive a characteristic function for the terminal log return;
+  \item recover option prices by numerical Fourier inversion;
+  \item solve a constrained, nonlinear and potentially ill-conditioned inverse
+        problem.
+\end{enumerate}
+
+\subsection{What is data, what is fixed and what is calibrated?}
+
+A calibration is reproducible only when these categories are separated.
+
+\begin{center}
+\begin{tabular}{@{}p{0.27\textwidth}p{0.64\textwidth}@{}}
+\toprule
+Category & Typical contents\\
+\midrule
+Observed market data & Spot or forward, option bid and ask prices, strikes,
+maturities, discount factors and dividend information.\\
+Fixed modelling choices & Risk-neutral Heston dynamics, characteristic-
+function convention, pricing formula, quote filters and residual definition.\\
+Numerical choices & Quadrature method and cutoff, solver, tolerances, bounds,
+parameter scaling and starting points.\\
+Calibrated quantities & $v_0,\kappa,\theta,\sigma,\rho$.\\
+Reported outputs & Fitted parameters, model prices and implied volatilities,
+residuals, convergence diagnostics and validation results.\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Interest rates and dividends are sometimes calibrated jointly with volatility,
+but that is a different and more weakly determined problem. In these notes they
+are treated as external market inputs. If the forward or discount curve is
+wrong, Heston parameters may compensate and give a visually plausible but
+economically misleading fit.
+
+The distinction between these stages matters. A calibration can converge even
+when the pricing formula is wrong. A tiny residual proves that the optimiser
+matched the numbers produced by its pricing engine; it does not independently
+prove that the pricing engine represents the stated stochastic model.
+
+\subsection{The forward problem and the inverse problem}
+
+It is useful to write the problem as a mathematical map. Suppose the market
+contains $m$ option quotes. Collect the five Heston parameters in
+$p=(v_0,\kappa,\theta,\sigma,\rho)$ and denote the pricing program by
+\begin{equation}
+ \mathcal P:\mathcal A\subset\R^5\longrightarrow\R^m,
+ \qquad p\longmapsto
+ \bigl(C_1(p),\ldots,C_m(p)\bigr),
+ \label{eq:pricing-map}
+\end{equation}
+where $\mathcal A$ is the set of admissible parameter vectors. Pricing is the
+\emph{forward problem}: $p$ is known and $\mathcal P(p)$ is required.
+Calibration is the \emph{inverse problem}: an observed vector
+$C^{\rm mkt}$ is known and we seek a $p$ for which
+$\mathcal P(p)\approx C^{\rm mkt}$.
+
+There are three reasons why the inverse problem is harder.
+
+\begin{enumerate}
+  \item The equations are nonlinear. Doubling $\sigma$, for example, does not
+        double all option prices.
+  \item The map need not be one-to-one on the finite set of quoted contracts.
+        Different parameter combinations may produce nearly the same prices.
+  \item Market quotes contain bid--ask uncertainty, stale observations,
+        rounding and model error. Exact equality is neither expected nor
+        necessarily desirable.
+\end{enumerate}
+
+The final point explains why calibration is posed as an optimisation problem.
+For a chosen residual vector $r(p)$, we minimise
+\begin{equation}
+ \mathcal L(p)=\frac12\lVert r(p)\rVert_2^2
+ =\frac12\sum_{i=1}^m r_i(p)^2.
+ \label{eq:generic-loss-early}
+\end{equation}
+The factor $1/2$ has no effect on the minimiser; it is included because it
+cancels the factor $2$ when the loss is differentiated.
+
+\begin{interpretationbox}
+Calibration is not the same as proving that the model is true. It finds the
+best approximation inside a chosen model class, for a chosen data set, loss
+function, parameter region and numerical method. Change any of these and the
+fitted parameters may change.
+\end{interpretationbox}
+
+\subsection{Calibration, statistical estimation and model risk}
+
+In a classical statistical problem, one specifies a probability model for
+observations and estimates parameters from repeated random data. Option
+calibration is often less ambitious. A cross-section of option quotes at one
+time is treated as a collection of targets, and the parameters are selected to
+match those targets. Unless an explicit observation-error distribution is
+specified, the resulting least-squares fit is not automatically a maximum-
+likelihood estimator and standard confidence intervals do not automatically
+apply.
+
+There are therefore three different sources of uncertainty:
+
+\begin{itemize}
+  \item \emph{quote uncertainty}: the unobserved executable value may lie
+        between bid and ask;
+  \item \emph{numerical uncertainty}: Fourier truncation, quadrature, implied-
+        volatility inversion and optimisation are approximate;
+  \item \emph{model uncertainty}: even an exact Heston calculation may not
+        reproduce every feature of the real market.
+\end{itemize}
+
+A senior quantitative review keeps these sources separate. Tightening a solver
+tolerance addresses numerical uncertainty; it does not reduce the bid--ask
+spread or repair a misspecified stochastic model.
+
+\subsection{A small example of an ill-conditioned inverse problem}
+
+The word \emph{ill-conditioned} has a precise meaning: small changes in the
+observed outputs can produce large changes in the inferred inputs. Consider the
+linear toy model
+\begin{equation}
+ \begin{pmatrix}y_1\\y_2\end{pmatrix}
+ =
+ \begin{pmatrix}1&1\\1&1+\varepsilon\end{pmatrix}
+ \begin{pmatrix}p_1\\p_2\end{pmatrix}.
+ \label{eq:toy-inverse-system}
+\end{equation}
+Its determinant is $\varepsilon$. When $\varepsilon$ is small, the two rows
+contain almost the same information. For $\varepsilon=0.01$ and
+$(p_1,p_2)=(1,1)$, the exact observations are $(y_1,y_2)=(2,2.01)$. Now change
+only the second observation from 2.01 to 2.02. Solving the perturbed system
+gives
+\[
+ p_1+p_2=2,
+ \qquad 0.01p_2=0.02,
+\]
+so $(p_1,p_2)=(0,2)$. A change of 0.01 in one observation has produced a
+change of 1 in each parameter.
+
+Nothing is wrong with the linear solver. The data determine the sum
+$p_1+p_2$ well but contain very little information that separates $p_1$ from
+$p_2$. Heston calibration has the same qualitative difficulty when two
+parameter changes create very similar movements in the option surface. Later,
+the singular values and right singular vectors of the calibration Jacobian
+will measure these weak directions.
+
+In practice $m$ is usually greater than five, so there are more option quotes
+than Heston parameters. That does not guarantee identification. Many quotes
+can carry nearly duplicated information, for example neighbouring strikes at
+one maturity. Nor should one expect exact equality
+$\mathcal P(p)=C^{\rm mkt}$: the market vector may not lie on the five-
+dimensional set of surfaces that Heston can generate. Least squares chooses a
+projection onto that model set under a stated weighting.
+
+\begin{checkpointbox}
+More observations do not automatically solve an inverse problem. What matters
+is whether the observations respond differently to the unknown parameter
+directions, and whether those differences are large relative to quote and
+numerical uncertainty.
+\end{checkpointbox}
+
+\section{Learning outcomes and prerequisites}
+
+By the end of these notes, you should be able to:
+
+\begin{itemize}
+  \item define European calls and puts, derive put--call parity and elementary
+        no-arbitrage bounds, and distinguish spot, prepaid-forward and forward
+        values;
+  \item define a risk-neutral expectation, implied volatility, vega,
+        characteristic function and volatility surface;
+  \item interpret every Heston parameter and derive the log-price dynamics;
+  \item derive the affine Riccati equations and state a stable closed-form
+        solution using one consistent sign convention;
+  \item apply the Lewis Fourier formula with the correct forward, discount and
+        dividend factors;
+  \item explain numerical truncation, quadrature error and branch selection;
+  \item formulate sensible price-space and implied-volatility-space objectives;
+  \item derive the Gauss--Newton and Levenberg--Marquardt steps;
+  \item diagnose weak identification, local minima and circular validation.
+\end{itemize}
+
+The only assumed mathematics is undergraduate calculus, linear algebra,
+ordinary differential equations, elementary probability and basic complex
+numbers. The stochastic-calculus facts needed below are introduced when used.
+
+\subsection{Roadmap and notation}
+
+Chapter 1 establishes the financial language and the calibration question.
+Chapter 2 introduces the probability and stochastic-calculus tools and states
+the Heston dynamics. Chapter 3 derives the characteristic function. Chapter 4
+turns that transform into option prices and controls numerical integration
+error. Chapters 5 and 6 define calibration targets and optimisation methods.
+Chapter 7 assembles the pieces into a validation workflow, and Chapter 8
+provides exercises and a glossary.
+
+The valuation time is labelled 0. A generic later time is $t$, and $T$ denotes
+the remaining maturity measured in years. The current asset price is $S_0$ and
+the terminal price is $S_T$. A capital $C$ denotes a call value, whereas the
+call payoff is $(S_T-K)^+$. Parameters are written as decimals: 20\% volatility
+is 0.20 and its variance is $0.20^2=0.04$. Prices are in currency units unless
+normalised explicitly.
+
+The notes use constant rates and a continuous dividend yield to keep the
+derivations transparent. In a production system, maturity-specific discount
+factors and forwards replace $e^{-rT}$ and $S_0e^{(r-q)T}$. The conceptual
+roles of discounting, forward moneyness and characteristic-function phases do
+not change.
+
+\section{Financial foundations}
+
+\subsection{Underlying asset, derivative, strike and maturity}
+
+Let $S_t>0$ be the price of a traded asset at time $t$. A \emph{derivative} is
+a contract whose payoff depends on another quantity, here the asset price. A
+European call option with strike $K>0$ and maturity $T>0$ pays
+\begin{equation}
+  (S_T-K)^+=\max(S_T-K,0)
+\end{equation}
+at time $T$. The holder exercises economically when $S_T>K$.
+
+The adjective \emph{European} means that exercise occurs only at maturity. It
+does not identify a geographical market. The \emph{strike} is the contractual
+purchase price. The \emph{maturity} is the remaining time until the payoff is
+settled.
+
+The positive-part notation is worth reading carefully. For any real number
+$x$, $x^+=\max(x,0)$. Consequently,
+\[
+(S_T-K)^+=
+\begin{cases}
+0, & S_T\le K,\\
+S_T-K, & S_T>K.
+\end{cases}
+\]
+The payoff is continuous but has a corner at $S_T=K$. This non-smooth corner
+is one reason why transform methods are attractive: they handle all terminal
+asset values at once rather than simulating separately around the strike.
+
+\begin{examplebox}
+Take a call with strike $K=100$. If $S_T=80$, exercise would mean paying 100
+for something worth 80, so the holder walks away and receives zero. If
+$S_T=100$, the payoff is again zero. If $S_T=125$, exercise produces an asset
+worth 125 in exchange for 100, so the payoff is 25. The option price today is
+not the payoff: it is the present value of the uncertain future payoff.
+\end{examplebox}
+
+\subsubsection{Put options and long versus short positions}
+
+A European put gives its holder the right, but not the obligation, to sell the
+asset for $K$ at $T$. Its payoff is
+\begin{equation}
+ (K-S_T)^+=
+ \begin{cases}
+ K-S_T,&S_T<K,\\
+ 0,&S_T\ge K.
+ \end{cases}
+ \label{eq:put-payoff}
+\end{equation}
+A low terminal asset price makes the put valuable because the holder can sell
+for more than the asset is worth in the market. A call protects or participates
+in upside; a put protects against downside.
+
+The buyer is \emph{long} the option and pays its price, also called the premium.
+The writer is \emph{short} the option, receives the premium and must honour the
+payoff if exercised. Ignoring funding of the initial premium, the long call's
+terminal profit is $(S_T-K)^+-C_0$, while the short call's terminal profit is
+the negative of this amount. Payoff and profit should not be confused: a call
+can finish with a positive payoff but still produce a negative investment
+profit if the premium was larger.
+
+More precisely, if the premium $C_0$ could have earned the risk-free rate, its
+time-$T$ opportunity cost is $C_0e^{rT}$. The terminal profit of a funded long
+call is therefore
+\begin{equation}
+ \Pi_T^{\rm call}=(S_T-K)^+-C_0e^{rT}.
+\end{equation}
+The break-even asset price, conditional on exercise, is
+$K+C_0e^{rT}$. Pricing theory values the payoff; a realised profit calculation
+also accounts for the premium and its funding.
+
+\begin{center}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Position & Right or obligation & Terminal payoff & Maximum loss at $T$\\
+\midrule
+Long call & Right to buy & $(S_T-K)^+$ & Funded premium\\
+Short call & Obligation to sell & $-(S_T-K)^+$ & Unbounded in the model\\
+Long put & Right to sell & $(K-S_T)^+$ & Funded premium\\
+Short put & Obligation to buy & $-(K-S_T)^+$ & Approximately $K$\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The statement that a short call has unbounded loss is a feature of the usual
+mathematical model, in which $S_T$ has no upper limit. Real markets have margin,
+default and position constraints, but those institutional features are not part
+of the European payoff formula.
+
+\subsubsection{Put--call parity}
+
+Consider two portfolios with the same strike and maturity.
+
+\begin{itemize}
+  \item Portfolio A: one call plus cash that will grow to $K$ at maturity. Its
+        current cash cost is $Ke^{-rT}$.
+  \item Portfolio B: one put plus a prepaid forward that delivers one unit of
+        the asset at maturity. The prepaid forward costs $S_0e^{-qT}$.
+\end{itemize}
+
+If $S_T\ge K$, Portfolio A is worth $(S_T-K)+K=S_T$, and Portfolio B is worth
+$0+S_T=S_T$. If $S_T<K$, Portfolio A is worth $0+K=K$, and Portfolio B is
+worth $(K-S_T)+S_T=K$. The terminal payoffs agree in every state. No-arbitrage
+therefore requires the current values to agree:
+\begin{equation}
+ C_0+Ke^{-rT}=P_0+S_0e^{-qT},
+ \label{eq:put-call-parity-foundation}
+\end{equation}
+or equivalently
+\begin{equation}
+ C_0-P_0=S_0e^{-qT}-Ke^{-rT}.
+\end{equation}
+
+Parity is a model-free relation under the stated European exercise, funding
+and dividend assumptions. It is useful for data cleaning and implementation:
+one may price calls and obtain puts from parity. Violations larger than trading
+costs may indicate inconsistent quotes or carry inputs.
+
+\subsubsection{Deriving elementary call-price bounds}
+
+The payoff is non-negative, so $C_0\ge0$. It is also no greater than $S_T$ in
+every state. The claim delivering $S_T$ at maturity has present value
+$S_0e^{-qT}$, hence
+\begin{equation}
+ C_0\le S_0e^{-qT}.
+\end{equation}
+From put--call parity and $P_0\ge0$,
+\begin{equation}
+ C_0=P_0+S_0e^{-qT}-Ke^{-rT}
+ \ge S_0e^{-qT}-Ke^{-rT}.
+\end{equation}
+Combining the non-negative and parity bounds gives
+\begin{equation}
+ \max(S_0e^{-qT}-Ke^{-rT},0)\le C_0\le S_0e^{-qT}.
+ \label{eq:call-bounds-foundation}
+\end{equation}
+These inequalities require no Heston or Black--Scholes assumption. A numerical
+price outside them cannot be repaired by calibration; the pricing or input
+convention must first be corrected.
+
+At any time before maturity, a call price is commonly separated into
+\emph{intrinsic value} and \emph{time value}. With dividends and discounting,
+the relevant lower no-arbitrage bound is
+$\max(S_0e^{-qT}-Ke^{-rT},0)$. Time value is the amount by which the option
+price exceeds that bound. It reflects the possibility that favourable future
+moves create an exercise payoff while unfavourable moves cannot make the
+payoff negative.
+
+At maturity the option has no remaining time value: its price equals its
+payoff. Before maturity, ``intrinsic value'' is used in two related ways. A
+screen may display the undiscounted spot quantity $(S_0-K)^+$, while a pricing
+argument uses the discounted lower bound in
+\eqref{eq:call-bounds-foundation}. With non-zero rates or dividends these are
+not identical. The convention should be stated when decomposing a price.
+
+Market premiums may be quoted per unit of underlying, per contract or in index
+points. If one contract represents $M$ units, its cash premium is typically
+$M C_0$. Contract multipliers do not change the per-unit pricing equations, but
+they matter for profit, risk and comparisons with traded quotes.
+
+Options are classified by moneyness. A call is \emph{in the money} when the
+relevant underlying or forward is above its strike, \emph{at the money} near
+equality, and \emph{out of the money} below the strike. For models and surface
+plots, forward log-moneyness
+\begin{equation}
+ k=\log\left(\frac{K}{F_{0,T}}\right)
+ \label{eq:forward-log-moneyness-early}
+\end{equation}
+is preferable to $K-S_0$ because it is dimensionless and automatically adjusts
+for maturity, rates and dividends. Under this convention, $k=0$ is at-the-
+money forward, $k<0$ is a lower strike and $k>0$ is a higher strike.
+
+Other moneyness conventions are common. Spot moneyness uses $K/S_0$; forward
+moneyness uses $K/F_{0,T}$; log-moneyness takes the logarithm; and traders may
+quote strikes by Black--Scholes delta. These labels are not interchangeable.
+For example, ``25-delta put'' depends on the volatility and delta convention,
+whereas $k=\log(K/F)$ is determined by strike and forward alone. This chapter
+uses forward log-moneyness because it separates deterministic carry from the
+stochastic return distribution.
+
+\subsection{Interest rates, dividends and discounting}
+
+Let $r$ be a continuously compounded risk-free interest rate and $q$ a
+continuous dividend yield. One unit of cash invested at rate $r$ grows to
+$e^{rT}$ after $T$ years. Conversely, one unit received at $T$ has present
+value $e^{-rT}$.
+
+If the asset continuously distributes dividends at yield $q$, holding the
+physical asset generates cash flows that an option holder does not receive.
+The no-arbitrage forward price for delivery at $T$ is
+\begin{equation}
+  F_{0,T}=S_0e^{(r-q)T}.
+\end{equation}
+This forward will be the natural centre of the Fourier formula.
+
+To understand continuous compounding, divide a year into $n$ intervals and
+compound a nominal rate $r$ at each interval. One unit becomes
+$(1+r/n)^n$. As $n\to\infty$ this tends to $e^r$. Over $T$ years the growth
+factor is $e^{rT}$, so discounting reverses accumulation:
+\[
+\text{present value}=e^{-rT}\times\text{future value}.
+\]
+The units matter. If $T$ is measured in years, then $r$, $q$ and $\kappa$ are
+annualised quantities. Mixing days for $T$ with annual rates is a scaling
+error, not a harmless convention.
+
+\begin{examplebox}
+At a continuously compounded rate of 3\%, the present value of 100 received in
+two years is $100e^{-0.03(2)}\approx94.18$. If $S_0=100$ and the continuous
+dividend yield is 1\%, the two-year prepaid forward value is
+$100e^{-0.01(2)}\approx98.02$, while the delivery price paid at maturity is
+$F_{0,2}=100e^{(0.03-0.01)2}\approx104.08$. Present values and maturity delivery
+prices answer different questions.
+\end{examplebox}
+
+\subsubsection{Discount curves rather than one constant rate}
+
+Real markets contain a term structure of interest rates. Let $D_r(0,T)$ be the
+price today of receiving one unit of currency at $T$. Under a deterministic
+instantaneous rate curve $r(s)$,
+\begin{equation}
+ D_r(0,T)=\exp\left\{-\int_0^T r(s)\dd s\right\}.
+\end{equation}
+The constant-rate formula $e^{-rT}$ is the special case $r(s)=r$. An equivalent
+continuously compounded zero rate for maturity $T$ is
+\begin{equation}
+ R(0,T)=-\frac{1}{T}\log D_r(0,T).
+\end{equation}
+
+Similarly, define
+$D_q(0,T)=\exp\{-\int_0^Tq(s)\dd s\}$ for a deterministic dividend-yield
+curve. The prepaid forward and forward delivery price are then
+\begin{equation}
+ \text{prepaid forward}=S_0D_q(0,T),
+ \qquad
+ F_{0,T}=\frac{S_0D_q(0,T)}{D_r(0,T)}.
+ \label{eq:curve-forward}
+\end{equation}
+Replacing a full curve by one rate for every maturity can create an artificial
+term-structure pattern that the volatility model is then wrongly asked to fit.
+
+The continuous yield $q$ is an approximation. For known discrete cash
+dividends $d_j$ paid before $T$, a simple prepaid-forward relation is
+\begin{equation}
+ \text{prepaid forward}
+ =S_0-\sum_{t_j\le T}d_jD_r(0,t_j),
+\end{equation}
+subject to the precise dividend assumptions. Equity-index and single-stock
+markets may therefore require different carry treatments.
+
+\subsubsection{Deriving the forward price by cash and carry}
+
+Consider two strategies that both deliver one unit of the asset at $T$.
+
+\begin{enumerate}
+  \item Enter a forward contract today and pay its delivery price $F_{0,T}$ at
+        maturity.
+  \item Buy enough of the dividend-paying asset today that reinvested dividends
+        leave one unit at maturity. This requires $e^{-qT}$ units now and costs
+        $S_0e^{-qT}$. Borrow this amount until $T$; the repayment is
+        $S_0e^{-qT}e^{rT}=S_0e^{(r-q)T}$.
+\end{enumerate}
+
+The terminal holdings are the same, so no-arbitrage requires the terminal
+payments to agree. Therefore $F_{0,T}=S_0e^{(r-q)T}$. If a quoted forward were
+higher, one could buy via cash and carry and sell the expensive forward. If it
+were lower, the reverse trade would be attractive, subject to practical
+short-selling and funding constraints.
+
+\subsubsection{Forward contracts and futures contracts}
+
+A forward is agreed today and normally settled once at maturity. A long
+forward with delivery price $K_F$ has terminal payoff $S_T-K_F$. At inception,
+the fair delivery price is chosen so the contract value is zero, giving
+$K_F=F_{0,T}$ under the assumptions above. A \emph{prepaid forward} is
+different: its delivery price is paid today, so its current value is
+$S_0e^{-qT}$ under constant yield.
+
+A futures contract is marked to market through daily margin payments. Under
+deterministic rates, forward and futures prices coincide in the standard model.
+With stochastic rates, daily settlement can create a difference because gains
+and losses are received at different times and reinvested at uncertain rates.
+These notes use forwards because $F_{0,T}$ is the natural centring quantity for
+log-moneyness and Fourier pricing.
+
+The two discount factors also have distinct meanings. $e^{-rT}$ discounts cash
+paid at maturity; $e^{-qT}$ represents the value today of retaining the asset's
+dividend benefits. They should not be interchanged in a pricing formula.
+
+\begin{definitionbox}
+An \emph{arbitrage} is a self-financing trading strategy with no initial net
+cost, no possibility of loss and a positive probability of profit. Modern
+derivative pricing starts by excluding arbitrage rather than by forecasting the
+most likely future asset price.
+\end{definitionbox}
+
+\subsubsection{The law of one price and replication}
+
+If two portfolios have exactly the same future cash flows in every possible
+state, the \emph{law of one price} says they must have the same value today.
+Otherwise one could buy the cheaper portfolio, sell the more expensive one and
+lock in the price difference without future risk. Put--call parity and the
+one-period option price below are applications of this principle.
+
+A portfolio \emph{replicates} a derivative when its future value matches the
+derivative payoff state by state. A trading strategy is \emph{self-financing}
+when changes in its holdings are funded by selling or buying assets within the
+portfolio, with no external cash injected or withdrawn after inception. If a
+self-financing strategy replicates a claim, no-arbitrage identifies the claim's
+price with the initial cost of the strategy.
+
+The textbook argument assumes sufficiently liquid trading, consistent borrowing
+and lending, the ability to take long and short positions, and no default or
+transaction costs. Real markets violate these assumptions to some degree.
+No-arbitrage formulas remain central benchmarks, but small price differences
+inside funding, bid--ask and capital costs need not be exploitable arbitrages.
+
+\begin{warningbox}
+``No-arbitrage'' is not a statement that prices never disagree. It is a model
+condition under specified trading rules. A practical arbitrage claim must state
+which instruments can be traded, at which bid or ask prices, with what funding,
+collateral and position constraints.
+\end{warningbox}
+
+\subsection{Risk-neutral valuation}
+
+The real-world probability measure describes actual economic probabilities.
+Derivative pricing instead uses an equivalent \emph{risk-neutral measure},
+denoted $\Q$, under which discounted tradable prices, after dividends, are
+martingales.
+
+A probability measure assigns probabilities to events. The notation
+$\mathbb P$ usually denotes the real-world or physical measure, while $\Q$
+denotes a pricing measure. They are \emph{equivalent} when they agree about
+which events are impossible: $\mathbb P(A)=0$ if and only if $\Q(A)=0$.
+They may assign different positive probabilities to possible events. This
+change of weights is what allows risk premia to move from asset drifts into the
+probability measure without inventing or deleting possible market paths.
+
+The superscript in $\E^\Q[X]$ identifies which probabilities are used in the
+expectation. The random payoff $X$ is the same object under $\mathbb P$ and
+$\Q$; its probability weighting changes. Forecasting questions are usually
+posed under $\mathbb P$, while no-arbitrage derivative valuation is posed under
+$\Q$.
+
+\begin{definitionbox}
+A stochastic process $M_t$ is a martingale relative to information
+$\mathcal F_t$ if $\E[|M_t|]<\infty$ and
+$\E[M_t\mid\mathcal F_s]=M_s$ for $s<t$. Conditional on current information,
+its future expected value equals its current value.
+\end{definitionbox}
+
+Under standard no-arbitrage assumptions, the call price is
+\begin{equation}\label{eq:risk-neutral-call}
+ C_0=e^{-rT}\E^{\Q}[(S_T-K)^+].
+\end{equation}
+Risk-neutral does not mean investors are actually indifferent to risk. It is a
+pricing representation in which risk premia are absorbed into the change of
+probability measure.
+
+With a continuous dividend yield, it is the discounted \emph{total-return}
+value that is a martingale. Reinvesting proportional dividends grows the number
+of asset units at rate $q$, so the total-return position has value $e^{qt}S_t$.
+Under $\Q$,
+\begin{equation}
+ e^{-rt}e^{qt}S_t=e^{-(r-q)t}S_t
+\end{equation}
+is a martingale under the stated constant-rate assumptions. Consequently,
+\begin{equation}
+ \E^\Q[S_T]=S_0e^{(r-q)T}=F_{0,T}.
+ \label{eq:risk-neutral-forward-mean}
+\end{equation}
+The risk-neutral expected future spot equals the forward price in this setting.
+It is not a real-world forecast of the average future spot.
+
+\subsubsection{A one-period derivation of risk-neutral pricing}
+
+Before using continuous-time stochastic calculus, consider a one-period model
+with no dividends during the period.
+Let the current asset price be $S_0$ and suppose that at time $T$ it is either
+$S_u$ or $S_d$, with $S_d<S_0e^{rT}<S_u$. A call pays
+$C_u=(S_u-K)^+$ in the up state and $C_d=(S_d-K)^+$ in the down state.
+
+Construct a portfolio holding $\Delta$ units of the asset and $B$ units of a
+risk-free bond. Match the option payoff in both states:
+\begin{align*}
+ \Delta S_u+Be^{rT}&=C_u,\\
+ \Delta S_d+Be^{rT}&=C_d.
+\end{align*}
+Subtracting gives
+\[
+ \Delta=\frac{C_u-C_d}{S_u-S_d},
+\]
+and either equation then determines $B$. Because the portfolio and option have
+identical payoffs, no-arbitrage gives $C_0=\Delta S_0+B$.
+
+The same result can be rearranged into an expectation. Define
+\begin{equation}
+ \widetilde p=
+ \frac{S_0e^{rT}-S_d}{S_u-S_d},
+ \qquad 1-\widetilde p=
+ \frac{S_u-S_0e^{rT}}{S_u-S_d}.
+\end{equation}
+The assumed inequality ensures both numbers lie between zero and one. Direct
+substitution gives
+\begin{equation}
+ C_0=e^{-rT}\bigl[\widetilde p C_u+(1-\widetilde p)C_d\bigr].
+\end{equation}
+The number $\widetilde p$ is a \emph{risk-neutral probability}. It is chosen so
+that the discounted asset is a martingale; it need not equal the real-world
+probability of an upward move. Equation \eqref{eq:risk-neutral-call} is the
+continuous-time counterpart of this replicating argument.
+
+\subsubsection{A numerical one-period example}
+
+Let $S_0=100$, $T=1$, $r=5\%$, $S_u=120$, $S_d=90$ and $K=100$. The call pays
+$C_u=20$ in the up state and $C_d=0$ in the down state. The replicating stock
+holding is
+\begin{equation}
+ \Delta=\frac{20-0}{120-90}=\frac23.
+\end{equation}
+Matching the down-state payoff gives
+\begin{equation}
+ \frac23(90)+Be^{0.05}=0,
+ \qquad B=-60e^{-0.05}\approx-57.0738.
+\end{equation}
+Thus the no-arbitrage call price is
+\begin{equation}
+ C_0=\frac23(100)-57.0738\approx9.5929.
+\end{equation}
+The risk-neutral up probability is
+\begin{equation}
+ \widetilde p=\frac{100e^{0.05}-90}{120-90}\approx0.5042,
+\end{equation}
+and discounted expectation gives the same value:
+\begin{equation}
+ e^{-0.05}\{0.5042(20)+(1-0.5042)(0)\}\approx9.5929.
+\end{equation}
+The actual probability of the up state could be 30\%, 70\% or another value;
+it is not needed because the payoff is replicated. The hedge ratio $\Delta$
+and bond holding determine the price.
+
+\subsubsection{Completeness and volatility risk}
+
+The one-period model has two terminal states and two traded building blocks,
+the stock and bond. Every state-dependent payoff can be replicated, so the
+market is \emph{complete} and the risk-neutral probabilities are unique.
+
+Heston introduces two sources of instantaneous randomness: an asset shock and
+a variance shock. If only the stock and cash account are traded, variance risk
+cannot generally be hedged perfectly using those two assets alone. The market
+is incomplete and no-arbitrage by itself does not uniquely determine the drift
+of variance under $\Q$. One must specify a market price of volatility risk or,
+as is common in calibration, specify the risk-neutral variance dynamics
+directly and infer their parameters from option prices.
+
+This explains why Heston parameters calibrated from derivatives are
+risk-neutral parameters. They are not automatically the same as parameters
+estimated from a historical time series under the real-world measure
+$\mathbb P$. The distinction is economic, not merely notational.
+
+In finite discrete-time models, the fundamental theorem of asset pricing makes
+the relationship precise: absence of arbitrage is equivalent, under suitable
+technical conditions, to the existence of an equivalent martingale measure;
+market completeness corresponds to uniqueness of that measure. Continuous-
+time versions require additional regularity, but the same organising idea
+underlies \eqref{eq:risk-neutral-call}.
+
+\begin{interpretationbox}
+In a complete model, replication determines a unique derivative value. In an
+incomplete stochastic-volatility model, the chosen risk-neutral dynamics add a
+pricing assumption about non-traded volatility risk. Calibration learns that
+assumption from option prices within the model class.
+\end{interpretationbox}
+
+\begin{checkpointbox}
+Risk-neutral valuation has two ingredients: discount the payoff at the cash
+rate, and take expectation under a probability measure that makes discounted
+tradable gains into martingales. It is not obtained by replacing an investor's
+risk preference with the claim that everyone is indifferent to risk.
+\end{checkpointbox}
+
+\subsection{Volatility, variance and the volatility surface}
+
+A return measures a relative price change. Over a short interval $\Delta t$,
+the simple return is $(S_{t+\Delta t}-S_t)/S_t$ and the log return is
+$\log(S_{t+\Delta t}/S_t)$. Volatility is a standard deviation of returns,
+usually annualised. Variance is volatility squared.
+
+If the simple return is $R=(S_{t+\Delta t}-S_t)/S_t$, then
+\begin{equation}
+ \log\left(\frac{S_{t+\Delta t}}{S_t}\right)=\log(1+R).
+\end{equation}
+For small $R$, the Taylor expansion $\log(1+R)=R-R^2/2+\cdots$ shows why
+simple and log returns are close but not identical. Log returns add across
+time:
+\begin{equation}
+ \log\left(\frac{S_T}{S_0}\right)
+ =\sum_{j=0}^{n-1}\log\left(\frac{S_{t_{j+1}}}{S_{t_j}}\right).
+\end{equation}
+This additivity is one reason log prices are used in continuous-time models.
+
+Volatility measures dispersion, not direction. A return distribution centred
+at $+10\%$ and one centred at $-10\%$ can have the same volatility. Nor does
+20\% annualised volatility mean the asset will move exactly 20\% in a year; it
+is a standard-deviation scale under a stated model or data calculation.
+
+Black--Scholes assumes one constant volatility. Market option prices imply a
+different Black--Scholes volatility for different strikes and maturities. The
+map
+\[
+ (K,T)\longmapsto \sigma_{\mathrm{imp}}(K,T)
+\]
+is called the \emph{implied-volatility surface}. At one maturity it is often
+called a smile or skew. Equity-index options commonly show higher implied
+volatility at low strikes, producing a downward skew.
+
+If daily log returns have standard deviation $s_{\rm day}$ and are treated as
+independent with roughly 252 trading days per year, the annualised volatility
+is approximately $s_{\rm day}\sqrt{252}$. The square root appears because
+independent variances add: 252 daily variances give annual variance
+$252s_{\rm day}^2$. This scaling is exact only under restrictive assumptions,
+but it explains the units used in diffusion models.
+
+Given observed log returns $x_1,\ldots,x_n$, the sample mean and sample variance
+are
+\begin{equation}
+ \bar x=\frac1n\sum_{j=1}^n x_j,
+ \qquad
+ s^2=\frac{1}{n-1}\sum_{j=1}^n(x_j-\bar x)^2.
+\end{equation}
+If these are daily observations, a conventional annualised historical
+volatility is $s\sqrt{252}$. A realised-variance estimator over a short horizon
+often uses a sum of squared high-frequency returns. Sampling frequency,
+overnight returns, market microstructure noise and non-independence all affect
+the result; ``historical volatility'' is not one uniquely defined number.
+
+Volatility is not directly observed. Historical volatility is computed from
+past returns; implied volatility is inferred from an option price through a
+pricing convention. They answer different questions. Historical volatility
+summarises realised variation under the real-world measure, whereas implied
+volatility is the Black--Scholes parameter that reproduces a risk-neutral
+market price.
+
+\subsubsection{Implied volatility is a price coordinate}
+
+For fixed $(S_0,K,T,r,q)$, the Black--Scholes call price is strictly increasing
+in its volatility input. Therefore an admissible option price can be mapped to
+one implied volatility. The market has not directly observed this volatility;
+it has observed a premium and reported the equivalent Black--Scholes number.
+
+This transformation is useful because a price error of 0.10 has different
+importance for a call worth 30 and a call worth 0.20. Implied volatility places
+quotes on a more comparable scale, though it becomes numerically sensitive
+when option vega is very small. Chapter 5 derives the inversion and its
+Jacobian carefully.
+
+Implied volatility should not be described without qualification as ``the
+market's expected future volatility''. It embeds risk-neutral probabilities,
+volatility risk premia, the whole terminal distribution and the Black--Scholes
+quoting convention. Different strikes at the same maturity produce different
+implied volatilities even though they refer to the same future time interval.
+
+Another useful surface coordinate is total implied variance
+\begin{equation}
+ w(k,T)=\sigma_{\rm imp}(k,T)^2T.
+\end{equation}
+Variance accumulates more naturally over time than volatility, so many surface
+interpolation and arbitrage analyses work with $w$ rather than
+$\sigma_{\rm imp}$ itself.
+
+\subsubsection{Why a surface rather than one volatility?}
+
+If Black--Scholes with one volatility described all quotes exactly, converting
+every quote to implied volatility would return the same number. In practice it
+does not. At a fixed maturity, the pattern across strikes is the smile or skew.
+Across maturities, the levels and shapes also change; this is the term
+structure of implied volatility. A stochastic-volatility model is introduced
+because it can generate part of this strike and maturity dependence while
+remaining low dimensional.
+
+In practice, a surface is assembled from discrete quotes rather than observed
+at every $(K,T)$. One selects reliable strikes and maturities, constructs
+discount factors and forwards, converts premiums to implied volatilities, and
+then interpolates or fits a smooth representation. Each step can introduce
+error. A Heston calibration to an already smoothed surface answers a different
+question from a calibration directly to executable bid and ask quotes.
+
+Surface coordinates also matter. Plotting against strike mixes price scale and
+carry across maturities. Plotting against forward log-moneyness $k=\log(K/F)$
+centres every maturity at its forward and is usually more informative for a
+cross-maturity comparison.
+
+The surface is not an arbitrary picture. Call prices at one maturity should be
+non-increasing and convex in strike:
+\begin{equation}
+ \frac{\partial C}{\partial K}\le0,
+ \qquad
+ \frac{\partial^2 C}{\partial K^2}\ge0.
+ \label{eq:strike-arbitrage}
+\end{equation}
+The first inequality says a right to buy at a higher price cannot be more
+valuable. The second follows from butterfly-spread no-arbitrage and, under
+regularity, the second derivative is proportional to the risk-neutral density.
+Raw quote cleaning should occur before calibration; a model should not be
+forced to reproduce obvious data errors or static arbitrage violations.
+
+The derivatives have an explicit probabilistic interpretation. If the terminal
+asset has risk-neutral density $f_{S_T}$, then
+\begin{equation}
+ C_0(K,T)=e^{-rT}\int_K^\infty(s-K)f_{S_T}(s)\dd s.
+\end{equation}
+Differentiating with respect to strike gives
+\begin{align}
+ \frac{\partial C_0}{\partial K}
+ &=-e^{-rT}\Q(S_T>K),\\
+ \frac{\partial^2C_0}{\partial K^2}
+ &=e^{-rT}f_{S_T}(K)\ge0.
+ \label{eq:breeden-litzenberger-foundation}
+\end{align}
+The first derivative is negative because a higher strike reduces the exercise
+region and payoff. The second derivative is non-negative because a probability
+density cannot be negative. In discrete quotes, vertical call spreads test the
+first property and butterfly spreads test the second.
+
+Across maturities, no-arbitrage conditions must account for discounting,
+dividends and changing forwards. It is not always correct to demand that raw
+call prices increase with maturity when carry differs. Surface construction
+typically works in forward-normalised prices or total variance and applies a
+calendar-consistency test under an explicit carry convention.
+
+\subsubsection{Why introduce stochastic volatility?}
+
+Black--Scholes assumes that the instantaneous variance is constant. Its
+standardised log return is Gaussian and one volatility prices every strike at a
+fixed maturity. Market smiles show that this distributional restriction is too
+strong.
+
+Heston makes instantaneous variance random and correlated with returns. Random
+integrated variance creates a richer mixture of return distributions, while
+negative return--variance correlation creates downside asymmetry. The model
+therefore produces skew and curvature using a small parameter set. It does not
+fit every arbitrage-free surface exactly, but it provides a coherent dynamic
+benchmark rather than an unrelated volatility number at each strike.
+
+\begin{examplebox}
+Suppose $S_0=100$, $r=2\%$, $q=1\%$ and $T=2$. Then
+$F_{0,T}=100e^{0.02}\approx102.02$. A strike of 100 is slightly below the
+forward and has $k=\log(100/102.02)\approx-0.020$. Calling it exactly at the
+money because $K=S_0$ ignores the two-year carry and is inconsistent with the
+Fourier convention used later.
+\end{examplebox}
+
+\begin{summarybox}
+An option is a contingent claim: its value depends on a future state that is
+unknown today. Calls and puts are linked by put--call parity, and elementary
+bounds follow from non-negative payoffs and the law of one price. Discount
+factors value future cash, while prepaid forwards and forwards account for the
+asset's dividend benefits and funding. No-arbitrage and replication lead to a
+discounted risk-neutral expectation; in an incomplete stochastic-volatility
+model, the risk-neutral variance dynamics are an additional pricing choice.
+
+Calibration reverses the pricing map. Instead of supplying parameters and
+calculating prices, we observe prices and infer parameters. This reverse map is
+nonlinear and may be ill-conditioned even with many quotes. A volatility
+surface is a transformed representation of option prices, not a directly
+observed forecast. A small fitting error is therefore only one part of a
+defensible calibration.
+\end{summarybox}
+
+\chapter{Probability, stochastic calculus and Heston dynamics}
+
+\section{Random variables, expectation and dependence}
+
+A \emph{random variable} is a measurable numerical outcome of an uncertain
+experiment. Its distribution tells us which values are possible and how
+probability is assigned to them. If $X$ has a density $f_X$, then for a
+suitable function $h$,
+\begin{equation}
+ \E[h(X)]=\int_{-\infty}^{\infty}h(x)f_X(x)\dd x.
+\end{equation}
+Expectation is an average weighted by probabilities; it need not be a value
+that the random variable can actually take. The variance
+\begin{equation}
+ \Var(X)=\E[(X-\E[X])^2]=\E[X^2]-\E[X]^2
+\end{equation}
+measures squared dispersion around the mean, and its square root is the
+standard deviation.
+
+For two square-integrable random variables, covariance and correlation are
+\begin{align}
+ \Cov(X,Y)&=\E[(X-\E[X])(Y-\E[Y])],\\
+ \Corr(X,Y)&=\frac{\Cov(X,Y)}{\sqrt{\Var(X)\Var(Y)}}.
+\end{align}
+Correlation is dimensionless and lies between $-1$ and $1$. Zero correlation
+does not usually imply independence, although it does for jointly Gaussian
+variables. This distinction matters in nonlinear models: the Heston state
+variables are not jointly Gaussian even though their instantaneous Brownian
+shocks are correlated Gaussian increments.
+
+\subsection{Conditional expectation and information}
+
+The notation $\E[X\mid\mathcal F_t]$ means the best mean-square prediction of
+$X$ using information available by time $t$. It is itself a random variable
+because different histories in $\mathcal F_t$ may imply different forecasts.
+Two rules will be used repeatedly:
+\begin{align}
+ \E[\E[X\mid\mathcal F_t]]&=\E[X],\\
+ \E[ZX\mid\mathcal F_t]&=Z\E[X\mid\mathcal F_t]
+ \quad\text{if }Z\text{ is known at time }t.
+\end{align}
+The first is the tower property. The second allows quantities already observed
+at time $t$ to be taken outside a conditional expectation.
+
+\section{Probability and stochastic-calculus toolkit}
+
+\subsection{Brownian motion}
+
+A standard Brownian motion $W_t$ satisfies $W_0=0$, has continuous paths,
+independent increments, and
+\[
+ W_{t+h}-W_t\sim N(0,h).
+\]
+The differential notation $\dd W_t$ represents a random increment of typical
+size $\sqrt{\dd t}$. It is not an ordinary differentiable function.
+
+Two Brownian motions $W^S$ and $W^v$ can be correlated. The notation
+\begin{equation}
+ \dd\langle W^S,W^v\rangle_t=\rho\dd t,
+ \qquad -1<\rho<1,
+\end{equation}
+means their instantaneous increments have correlation $\rho$. The angle
+brackets denote quadratic covariation.
+
+The normal notation $N(0,h)$ means a Gaussian distribution with mean zero and
+variance $h$. Thus the standard deviation of a Brownian increment is
+$\sqrt h$. On a time interval one hundred times shorter, the typical shock is
+only ten times smaller, not one hundred times smaller. This square-root scaling
+is the source of both diffusion volatility and quadratic variation.
+
+Brownian paths are continuous but, with probability one, nowhere
+differentiable. The expression $\dd W_t/\dd t$ therefore does not define an
+ordinary time derivative. Stochastic differential notation is shorthand for
+an integral equation. For example,
+\[
+ \dd X_t=a_t\dd t+b_t\dd W_t
+\]
+means
+\[
+ X_t=X_0+\int_0^t a_s\dd s+\int_0^t b_s\dd W_s.
+\]
+The first integral is an ordinary time integral. The second is an It\^o
+stochastic integral, defined as a mean-square limit of sums whose integrands
+are evaluated using currently available information.
+
+\subsubsection{Quadratic variation}
+
+Take a partition $0=t_0<t_1<\cdots<t_n=T$. For a differentiable function,
+the sum of squared increments tends to zero as the partition is refined. For
+Brownian motion,
+\begin{equation}
+ \sum_{j=0}^{n-1}(W_{t_{j+1}}-W_{t_j})^2
+ \longrightarrow T
+ \quad\text{in probability}.
+\end{equation}
+This is expressed symbolically as $(\dd W_t)^2=\dd t$. Products involving
+ordinary time increments are smaller:
+$(\dd t)^2=0$ and $\dd t\,\dd W_t=0$ at It\^o order. These are not algebraic
+identities between infinitesimals; they are a compact record of which terms
+survive in limits of stochastic sums.
+
+\subsubsection{Constructing correlated shocks}
+
+Let $Z_1,Z_2$ be independent standard normal variables. Then
+\[
+ X=Z_1,
+ \qquad Y=\rho Z_1+\sqrt{1-\rho^2}Z_2
+\]
+are standard normal with correlation $\rho$. The continuous-time analogue is
+\begin{equation}
+ \dd W_t^v=\rho\dd W_t^S+sqrt{1-\rho^2}\dd W_t^\perp,
+ \label{eq:correlated-brownian-construction}
+\end{equation}
+where $W^\perp$ is independent of $W^S$. Equation
+\eqref{eq:correlated-brownian-construction} is useful in simulation and makes
+the restriction $|\rho|\le1$ transparent.
+
+\subsection{It\^o's formula}
+
+For an It\^o process
+\[
+ \dd X_t=a(X_t,t)\dd t+b(X_t,t)\dd W_t
+\]
+and a twice differentiable function $f(x,t)$, It\^o's formula is
+\begin{equation}\label{eq:ito}
+ \dd f(X_t,t)=
+ \left(f_t+a f_x+\frac12b^2f_{xx}\right)\dd t+b f_x\dd W_t.
+\end{equation}
+The extra term $\tfrac12b^2f_{xx}$ distinguishes stochastic calculus from the
+ordinary chain rule. It arises because $(\dd W_t)^2$ behaves like $\dd t$.
+
+\subsubsection{Why the It\^o correction appears}
+
+Apply an ordinary second-order Taylor expansion over a short interval:
+\[
+ \Delta f\approx f_t\Delta t+f_x\Delta X
+ +\frac12f_{xx}(\Delta X)^2.
+\]
+For $\Delta X=a\Delta t+b\Delta W$, expand the square:
+\[
+ (\Delta X)^2=a^2(\Delta t)^2+2ab\Delta t\Delta W
+ +b^2(\Delta W)^2.
+\]
+The first two terms disappear at first order, while
+$(\Delta W)^2$ accumulates like $\Delta t$. Therefore the second-order Taylor
+term contributes the first-order drift $\tfrac12b^2f_{xx}\Delta t$. It\^o's
+formula is an ordinary Taylor expansion with Brownian scaling taken seriously.
+
+\begin{examplebox}
+Suppose $\dd S_t=\mu S_t\dd t+\eta S_t\dd W_t$ with constant $\mu$ and
+$\eta$. Apply It\^o's formula to $f(S)=\log S$:
+\[
+ \dd\log S_t=\left(\mu-\frac12\eta^2\right)\dd t+\eta\dd W_t.
+\]
+Integrating gives
+\[
+ S_T=S_0\exp\left\{\left(\mu-\tfrac12\eta^2\right)T+\eta W_T\right\}.
+\]
+The $-\eta^2/2$ term ensures that $\E[S_T]=S_0e^{\mu T}$, because
+$\E[e^{\eta W_T}]=e^{\eta^2T/2}$. Omitting the It\^o correction would give the
+wrong mean.
+\end{examplebox}
+
+For a function of two It\^o processes, cross-variation adds mixed derivatives.
+If $X$ and $Y$ have diffusion coefficients $b_X,b_Y$ and instantaneous shock
+correlation $\rho$, the drift of $f(X,Y,t)$ includes
+$\rho b_Xb_Y f_{xy}$. This is the origin of the mixed derivative in the Heston
+generator.
+
+\subsection{Characteristic functions}
+
+For a real random variable $X$, its characteristic function is
+\begin{equation}
+ \phi_X(u)=\E[e^{\mathrm{i}uX}],\qquad u\in\R,
+\end{equation}
+where $\mathrm{i}^2=-1$. It is the Fourier transform of the probability
+distribution. Characteristic functions always exist because
+$|e^{\mathrm{i}uX}|=1$. Under regularity conditions, the distribution and
+expectations of suitable payoffs can be recovered by Fourier inversion.
+
+The argument will later be complex, such as $u-\mathrm{i}/2$. That is an
+analytic continuation of the characteristic function and requires the
+corresponding exponential moment to be finite.
+
+Characteristic functions turn sums of independent random variables into
+products. If $X$ and $Y$ are independent,
+\[
+ \phi_{X+Y}(u)=\E[e^{\mathrm{i}uX}e^{\mathrm{i}uY}]
+ =\phi_X(u)\phi_Y(u).
+\]
+They also encode moments. If the relevant moments exist, differentiation at
+zero gives
+\begin{equation}
+ \phi_X'(0)=\mathrm{i}\E[X],
+ \qquad
+ \phi_X''(0)=-\E[X^2].
+\end{equation}
+
+\begin{examplebox}
+If $X\sim N(m,s^2)$, completing the square in the Gaussian integral gives
+\begin{equation}
+ \phi_X(u)=\exp\left(\mathrm{i}um-\frac12s^2u^2\right).
+\end{equation}
+For the Black--Scholes centred log forward return,
+$m=-\tfrac12\eta^2T$ and $s^2=\eta^2T$. Hence
+$\phi(-\mathrm{i})=\exp(m+s^2/2)=1$, which is the same martingale-moment check
+used later for Heston.
+\end{examplebox}
+
+If $X$ has an integrable density and characteristic function, Fourier inversion
+formally gives
+\begin{equation}
+ f_X(x)=\frac{1}{2\pi}\int_{-\infty}^{\infty}
+ e^{-\mathrm{i}ux}\phi_X(u)\dd u.
+\end{equation}
+Option pricing could insert this density into an expectation, but the call
+payoff grows like $e^x$ in log-price coordinates and is not integrable under a
+plain Fourier transform. The shifted argument in the Lewis formula supplies
+the necessary damping.
+
+\section{The Heston stochastic-volatility model}
+
+Under the risk-neutral measure $\Q$, Heston specifies
+\begin{align}
+ \dd S_t &= (r-q)S_t\dd t+\sqrt{v_t}S_t\dd W_t^S,
+ \label{eq:heston-s}\\
+ \dd v_t &= \kappa(\theta-v_t)\dd t+\sigma\sqrt{v_t}\dd W_t^v,
+ \label{eq:heston-v}\\
+ \dd\langle W^S,W^v\rangle_t&=\rho\dd t.\label{eq:heston-corr}
+\end{align}
+
+Here $v_t$ is instantaneous variance, so $\sqrt{v_t}$ is instantaneous
+volatility. The parameter vector is
+\[
+ p=(v_0,\kappa,\theta,\sigma,\rho).
+\]
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.12\textwidth}>{\raggedright\arraybackslash}p{0.25\textwidth}>{\raggedright\arraybackslash}p{0.54\textwidth}@{}}
+\toprule
+Symbol & Name & Interpretation \\
+\midrule
+$v_0$ & Initial variance & Variance at the valuation time. Its square root is
+the model's current instantaneous volatility. \\
+$\kappa$ & Mean-reversion speed & Rate at which variance is pulled toward
+$\theta$. It has units of inverse time. \\
+$\theta$ & Long-run variance & Level toward which the conditional mean of
+variance converges. \\
+$\sigma$ & Volatility of variance & Often called vol-of-vol. It controls the
+randomness and curvature of the variance process. \\
+$\rho$ & Shock correlation & Correlation between price and variance shocks.
+Negative values generate the familiar equity skew. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Reading the stochastic differential equations}
+
+Over a short interval of length $\Delta t$, the equations suggest the local
+approximations
+\begin{align*}
+ \frac{\Delta S_t}{S_t}
+ &\approx(r-q)\Delta t+\sqrt{v_t}\sqrt{\Delta t}\,Z_S,\\
+ \Delta v_t
+ &\approx\kappa(\theta-v_t)\Delta t
+ +\sigma\sqrt{v_t}\sqrt{\Delta t}\,Z_v,
+\end{align*}
+where $(Z_S,Z_v)$ are standard normal with correlation $\rho$. The drift terms
+are of order $\Delta t$ and the random terms are of order $\sqrt{\Delta t}$.
+For very short intervals the random term is typically larger, even though its
+conditional mean is zero.
+
+The units provide a useful error check. Variance $v$, $v_0$ and $\theta$ have
+units ``per year''. Volatility $\sqrt v$ has units ``per square-root year''.
+The parameter $\kappa$ has units ``per year''. Because
+$\sigma\sqrt v\dd W$ must have the same units as $\dd v$, $\sigma$ has units
+``per year''. Correlation has no units. An implementation that silently treats
+$20\%$ as 20 rather than 0.20 changes variance by a factor of ten thousand.
+
+\subsection{How each parameter changes option prices}
+
+The parameter interpretations are not merely labels.
+
+\begin{itemize}
+  \item $v_0$ has its strongest influence at short maturities because there is
+        little time for variance to move away from its initial level.
+  \item $\theta$ controls the variance level seen over long horizons.
+  \item $\kappa$ controls how quickly the influence of $v_0$ is replaced by
+        the influence of $\theta$. Only products such as $\kappa T$ are
+        dimensionless, so the maturity range is crucial for identifying it.
+  \item $\sigma$ makes future variance more dispersed. This tends to increase
+        smile curvature and makes the distribution of returns less Gaussian.
+  \item $\rho$ couples return and variance shocks. Negative $\rho$ means a
+        negative price shock tends to coincide with a positive variance shock,
+        increasing the relative value of low-strike downside protection.
+\end{itemize}
+
+These effects overlap. For example, increasing $\sigma$ while changing
+$\rho$ can preserve much of the observed skew. Parameter interpretation should
+therefore be based on sensitivities and identification diagnostics, not on a
+one-parameter-at-a-time story alone.
+
+\subsubsection{The leverage effect and skew}
+
+Suppose $\rho<0$. From
+\eqref{eq:correlated-brownian-construction}, a negative realisation of
+$\dd W^S$ contributes a positive component to $\dd W^v$. The asset falls while
+variance rises. This creates a distribution with heavier downside risk than a
+symmetric lognormal model. Low-strike puts, or equivalently low-strike calls by
+put--call parity, become more valuable. When translated into Black--Scholes
+volatility, their higher prices appear as a downward equity skew.
+
+Correlation is not the only source of skew, and the relationship is not
+one-to-one. Maturity, vol-of-vol and the current variance level also matter.
+Nevertheless, the sign of $\rho$ has a clear economic and probabilistic role.
+
+The variance equation is a Cox--Ingersoll--Ross square-root diffusion. Taking
+expectations and using that the stochastic integral has mean zero gives
+\begin{equation}
+ \frac{\dd}{\dd t}\E[v_t]=\kappa(\theta-\E[v_t]).
+\end{equation}
+Solving this linear ODE yields
+\begin{equation}\label{eq:mean-variance}
+ \E[v_t]=\theta+(v_0-\theta)e^{-\kappa t}.
+\end{equation}
+Thus the deviation from the long-run mean decays exponentially. The variance
+half-life is $\log 2/\kappa$.
+
+\begin{examplebox}
+With $v_0=\theta=0.04$ the initial and long-run volatility are both 20\%.
+With $\kappa=1.5$, the half-life is $\log(2)/1.5\approx0.462$ years, or about
+5.5 months. Because $v_0=\theta$, the conditional mean in
+\eqref{eq:mean-variance} stays at 0.04, although realised variance remains
+random when $\sigma>0$.
+\end{examplebox}
+
+\subsection{Integrated variance}
+
+Conditional on a complete path of variance, the asset accumulates the random
+variance
+\begin{equation}
+ I_T=\int_0^T v_t\dd t.
+\end{equation}
+This is called integrated variance. Its square root is related to realised
+volatility over the horizon. Taking expectations and using
+\eqref{eq:mean-variance},
+\begin{align}
+ \E[I_T]
+ &=\int_0^T\E[v_t]\dd t\\
+ &=\theta T+(v_0-\theta)\frac{1-e^{-\kappa T}}{\kappa}.
+ \label{eq:expected-integrated-variance}
+\end{align}
+For very small $T$, this is approximately $v_0T$. For very large $T$, the
+average $\E[I_T]/T$ tends to $\theta$. These limits explain why short- and
+long-dated options provide different information.
+
+\subsection{Risk-neutral parameters versus real-world parameters}
+
+Equations \eqref{eq:heston-s}--\eqref{eq:heston-v} are written under $\Q$
+because the objective is derivative pricing. A time-series model for realised
+returns would be written under the real-world measure $\mathbb P$ and may have
+different variance drift parameters. The change from $\mathbb P$ to $\Q$
+contains a market price of volatility risk. Therefore a $\theta$ calibrated
+from option prices should not automatically be interpreted as the physical
+long-run average of future realised variance.
+
+This distinction prevents a common conceptual mistake: option calibration
+mostly learns a risk-neutral distribution, while forecasting requires a real-
+world distribution. Connecting the two requires additional assumptions and
+data.
+
+\subsection{The Feller condition}
+
+A sufficient condition for the CIR process to remain strictly positive is
+\begin{equation}\label{eq:feller}
+ 2\kappa\theta>\sigma^2.
+\end{equation}
+If it fails, the process remains non-negative in the exact model but may reach
+zero. The characteristic function can still be well defined. Simulation
+schemes, however, require more care near zero.
+
+\begin{examplebox}
+For $(\kappa,\theta,\sigma)=(1.5,0.04,0.5)$,
+\[
+2\kappa\theta-\sigma^2=2(1.5)(0.04)-0.5^2=-0.13.
+\]
+The Feller condition is violated. The ratio $2\kappa\theta/\sigma^2=0.48$
+is also useful because it measures distance from the boundary on a relative
+scale.
+\end{examplebox}
+
+The strict inequality is sufficient for the boundary at zero to be
+unattainable. It is not a universal admissibility requirement for pricing.
+Imposing it as a hard calibration constraint can materially worsen a fit,
+particularly for equity surfaces that prefer high vol-of-vol. If it is not
+imposed, report the quantity $2\kappa\theta-\sigma^2$ and understand the
+consequences for simulation.
+
+Naive Euler simulation can produce a negative numerical variance even though
+the exact CIR process is non-negative. Practitioners use schemes such as full
+truncation Euler, quadratic-exponential simulation or exact transition methods
+when available. This is a discretisation issue; it should not be confused with
+the mathematical boundary behaviour of the continuous-time process.
+
+\begin{summarybox}
+Brownian motion supplies random shocks whose size over a short interval is of
+order $\sqrt{\dd t}$. It\^o's formula is the corresponding chain rule and
+contains a quadratic-variation correction. Heston uses one Brownian motion for
+the asset and a correlated Brownian motion for variance. The variance follows
+a non-negative, mean-reverting square-root process. The five parameters affect
+different surface features, but their effects overlap, which will later make
+calibration an identification problem as well as an optimisation problem.
+\end{summarybox}
+
+\chapter{Log returns and the affine characteristic function}
+
+\section{From the asset dynamics to the log-return dynamics}
+
+Set $X_t=\log S_t$. Apply It\^o's formula with $f(S)=\log S$,
+$f'(S)=1/S$ and $f''(S)=-1/S^2$. From \eqref{eq:heston-s},
+\begin{align}
+ \dd X_t
+ &=\frac{1}{S_t}\dd S_t-\frac12\frac{1}{S_t^2}(\dd S_t)^2\\
+ &=(r-q)\dd t+\sqrt{v_t}\dd W_t^S-\frac12v_t\dd t\\
+ &=\left(r-q-\frac12v_t\right)\dd t+\sqrt{v_t}\dd W_t^S.
+ \label{eq:log-s}
+\end{align}
+
+Define the centred log forward return
+\begin{equation}\label{eq:centered-y}
+ Y_T=\log\left(\frac{S_T}{F_{0,T}}\right)
+ =\log\left(\frac{S_T}{S_0}\right)-(r-q)T.
+\end{equation}
+It contains the stochastic part of the log return after removing the initial
+spot and deterministic risk-neutral drift. This is the variable whose
+characteristic function will be implemented below.
+
+Integrating \eqref{eq:log-s} from 0 to $T$ gives
+\begin{equation}
+ \log\left(\frac{S_T}{S_0}\right)
+ =(r-q)T-\frac12\int_0^T v_t\dd t
+ +\int_0^T\sqrt{v_t}\dd W_t^S.
+ \label{eq:integrated-log-return}
+\end{equation}
+Subtracting $(r-q)T$ therefore yields
+\begin{equation}
+ Y_T=-\frac12\int_0^T v_t\dd t
+ +\int_0^T\sqrt{v_t}\dd W_t^S.
+ \label{eq:centered-return-integral}
+\end{equation}
+This formula shows why the return distribution is not simply Gaussian. Both
+the accumulated drift correction and the scale of the Brownian integral depend
+on the random variance path. Moreover, the variance path is correlated with
+the return shock when $\rho\ne0$.
+
+The exponential martingale property gives a fundamental check:
+\begin{equation}
+ \E^\Q[e^{Y_T}]=1.
+ \label{eq:centered-martingale-moment}
+\end{equation}
+Indeed, $S_T=F_{0,T}e^{Y_T}$ and risk-neutral pricing requires
+$\E^\Q[S_T]=F_{0,T}$. Equation
+\eqref{eq:centered-martingale-moment} is stronger than merely checking that a
+computed characteristic function is finite.
+
+\subsection{Three characteristic-function conventions}
+
+Let
+\[
+ R_T=\log(S_T/S_0),\qquad X_T=\log S_T,
+ \qquad Y_T=R_T-(r-q)T.
+\]
+Their characteristic functions satisfy
+\begin{align}
+ \phi_R(u)&=e^{\mathrm{i}u(r-q)T}\phi_Y(u),\\
+ \phi_X(u)&=e^{\mathrm{i}u\log S_0}\phi_R(u)
+ =e^{\mathrm{i}u[\log S_0+(r-q)T]}\phi_Y(u).
+ \label{eq:cf-convention-map}
+\end{align}
+The three functions contain the same stochastic information, but they are not
+numerically equal. A pricing formula written for $\phi_X$ already contains spot
+and drift in its phase. A formula written for $\phi_Y$ must add the correct
+forward moneyness and discount factors elsewhere.
+
+\begin{examplebox}
+If $S_0=100$, $r-q=0.03$, $T=2$ and $u=1$, then the deterministic phase between
+$\phi_X$ and $\phi_Y$ is
+$\exp\{\mathrm{i}[\log 100+0.06]\}$. Dropping it changes the real and imaginary
+parts of the transform even though the Heston parameters are unchanged. When
+rates are set to zero in every unit test, part of this error becomes invisible.
+\end{examplebox}
+
+\begin{warningbox}
+Characteristic-function conventions are not interchangeable. A function for
+$Y_T$, a function for $\log(S_T/S_0)$ and a function for $\log S_T$ differ by
+known exponential phase factors. The Fourier pricing formula must use the same
+convention. Missing this point produces wrong prices whenever rates or
+dividends are non-zero, even if a self-generated calibration fits perfectly.
+\end{warningbox}
+
+\section{Deriving the affine characteristic function}
+
+\subsection{The exponential-affine ansatz}
+
+For time to maturity $\tau=T-t$, consider
+\[
+ f(\tau,x,v;u)=\E^{\Q}[e^{\mathrm{i}uX_T}\mid X_t=x,v_t=v].
+\]
+The Markov property means that current $(x,v)$ contains all state information
+required for this conditional expectation. The terminal condition is
+$f(0,x,v;u)=e^{\mathrm{i}ux}$.
+
+The affine structure suggests
+\begin{equation}\label{eq:affine-ansatz}
+ f(\tau,x,v;u)=\exp\{\mathrm{i}ux+A(\tau,u)+D(\tau,u)v\},
+ \qquad A(0,u)=D(0,u)=0.
+\end{equation}
+
+The expectation $f$ is a deterministic function once the present state
+$(x,v)$ is fixed. The variable $\tau$ counts time remaining, so $\tau=0$ is
+maturity. The terminal condition follows immediately:
+\[
+ f(0,x,v;u)=e^{\mathrm{i}uX_T}\big|_{X_T=x}=e^{\mathrm{i}ux}.
+\]
+This forces $A(0,u)=D(0,u)=0$.
+
+Why guess an exponential-affine form? The log-price drift, variance drift and
+instantaneous covariance in the generator are affine functions of $v$: each
+is a constant plus a multiple of $v$. Differentiating an exponential-affine
+function reproduces the same function multiplied by constants or powers of
+$D$. The backward equation can therefore be separated into a constant term and
+a coefficient of $v$. This closure is the defining computational advantage of
+an affine diffusion.
+
+\subsection{The generator and backward equation}
+
+The infinitesimal generator of $(X_t,v_t)$ is
+\begin{align}
+\mathcal L f={}&\left(r-q-\frac12v\right)f_x
++\kappa(\theta-v)f_v+\frac12v f_{xx}
++\rho\sigma v f_{xv}+\frac12\sigma^2v f_{vv}.
+\end{align}
+The conditional expectation satisfies the backward Kolmogorov equation
+\begin{equation}
+ -f_\tau+\mathcal Lf=0.
+\end{equation}
+
+The sign often causes confusion. In calendar time $t$, the backward equation
+is $f_t+\mathcal Lf=0$. Since $\tau=T-t$, the chain rule gives
+$f_t=-f_\tau$, hence $-f_\tau+\mathcal Lf=0$, or equivalently
+$f_\tau=\mathcal Lf$.
+
+For a diffusion with drift vector $\mu$ and instantaneous covariance matrix
+$a$, the generator has the generic form
+\[
+ \mathcal L f=\sum_i\mu_i f_i+\frac12\sum_{i,j}a_{ij}f_{ij}.
+\]
+For $(X,v)$, the covariance matrix is
+\begin{equation}
+ a(x,v)=v
+ \begin{pmatrix}
+ 1&\rho\sigma\\
+ \rho\sigma&\sigma^2
+ \end{pmatrix}.
+\end{equation}
+The off-diagonal entries occur twice in the double sum and, after multiplication
+by $1/2$, produce the single mixed term $\rho\sigma v f_{xv}$.
+
+For the ansatz \eqref{eq:affine-ansatz},
+\[
+f_x=\mathrm{i}uf,\quad f_{xx}=-u^2f,\quad
+f_v=Df,\quad f_{vv}=D^2f,\quad f_{xv}=\mathrm{i}uDf,
+\quad f_\tau=(A_\tau+D_\tau v)f.
+\]
+Substitution, division by non-zero $f$, and collection of constant and
+$v$ terms gives
+\begin{align}
+ A_\tau&=\mathrm{i}u(r-q)+\kappa\theta D,
+ \label{eq:A-ode}\\
+ D_\tau&=\frac12\sigma^2D^2+(\rho\sigma\mathrm{i}u-\kappa)D
+ -\frac12(u^2+\mathrm{i}u).\label{eq:D-riccati}
+\end{align}
+Equation \eqref{eq:D-riccati} is a Riccati ODE: a first-order ODE that is
+quadratic in the unknown function.
+
+Here is the collection step explicitly. Dividing the generator by $f$ gives
+\begin{align*}
+ \frac{\mathcal Lf}{f}
+={}&\mathrm{i}u(r-q)-\frac12\mathrm{i}uv
++\kappa\theta D-\kappa vD-\frac12u^2v\\
+&+\rho\sigma\mathrm{i}uvD+\frac12\sigma^2vD^2\\
+={}&\bigl[\mathrm{i}u(r-q)+\kappa\theta D\bigr]\\
+&+v\left[\frac12\sigma^2D^2
+ +(\rho\sigma\mathrm{i}u-\kappa)D
+ -\frac12(u^2+\mathrm{i}u)\right].
+\end{align*}
+On the other hand, $f_\tau/f=A_\tau+D_\tau v$. Equality for every $v\ge0$
+requires the constant terms to match and the coefficients of $v$ to match,
+producing \eqref{eq:A-ode} and \eqref{eq:D-riccati}. No term may be moved
+between the two equations without changing the characteristic-function
+convention.
+
+\subsection{A stable closed-form solution}
+
+Define
+\begin{align}
+ b(u)&=\kappa-\rho\sigma\mathrm{i}u,\\
+ d(u)&=\sqrt{b(u)^2+\sigma^2(u^2+\mathrm{i}u)},\label{eq:d-def}\\
+ g(u)&=\frac{b(u)-d(u)}{b(u)+d(u)}.\label{eq:g-def}
+\end{align}
+Choose the square-root branch so that $\RePart(d(u))\ge 0$. Then
+\begin{equation}\label{eq:D-solution}
+D(T,u)=\frac{b(u)-d(u)}{\sigma^2}
+\frac{1-e^{-d(u)T}}{1-g(u)e^{-d(u)T}},
+\end{equation}
+and the drift-free affine term is
+\begin{equation}\label{eq:C-solution}
+C(T,u)=\frac{\kappa\theta}{\sigma^2}
+\left[(b(u)-d(u))T
+-2\log\left(\frac{1-g(u)e^{-d(u)T}}{1-g(u)}\right)\right].
+\end{equation}
+
+\subsubsection{Solving the Riccati equation}
+
+The derivation of \eqref{eq:D-solution} is short enough to show. With
+$b=\kappa-\rho\sigma\mathrm{i}u$, the Riccati equation is
+\[
+ D_\tau=\frac12\sigma^2D^2-bD-\frac12(u^2+\mathrm{i}u).
+\]
+Its two stationary roots are
+\begin{equation}
+ D_- =\frac{b-d}{\sigma^2},
+ \qquad
+ D_+ =\frac{b+d}{\sigma^2},
+\end{equation}
+so it factorises as
+\begin{equation}
+ D_\tau=\frac12\sigma^2(D-D_-)(D-D_+).
+ \label{eq:riccati-factorised}
+\end{equation}
+Separate variables and use partial fractions:
+\[
+ \frac{\dd D}{(D-D_-)(D-D_+)}=\frac12\sigma^2\dd\tau.
+\]
+Since $D_+-D_-=2d/\sigma^2$, integration gives
+\begin{equation}
+ \frac{D-D_-}{D-D_+}=c\,e^{-d\tau}.
+\end{equation}
+The initial condition $D(0)=0$ implies $c=D_-/D_+=g$. Solving the last
+equation for $D$ yields
+\[
+ D(\tau)=D_-\frac{1-e^{-d\tau}}{1-ge^{-d\tau}},
+\]
+which is \eqref{eq:D-solution}.
+
+Next write
+\begin{equation}
+ A(\tau,u)=\mathrm{i}u(r-q)\tau+C(\tau,u).
+\end{equation}
+Equation \eqref{eq:A-ode} then gives $C_\tau=\kappa\theta D$ and
+$C(0,u)=0$. Therefore
+\begin{equation}
+ C(\tau,u)=\kappa\theta\int_0^\tau D(s,u)\dd s.
+\end{equation}
+Integrating the rational expression in $e^{-ds}$ produces
+\eqref{eq:C-solution}. This explains why $C$ contains a complex logarithm and
+why its branch must be consistent with the square root used in $d$.
+
+\begin{checkpointbox}
+At $\tau=0$, both $1-e^{-d\tau}$ and the logarithm in $C$ vanish, so
+$C(0,u)=D(0,u)=0$. Differentiating the closed forms at zero must recover the two
+ODEs. These checks are simple and catch many sign mistakes.
+\end{checkpointbox}
+
+The characteristic function of the centred return \eqref{eq:centered-y} is
+\begin{equation}\label{eq:cf-centered}
+ \phi_Y(u;T)=\exp\{C(T,u)+D(T,u)v_0\}.
+\end{equation}
+The full log-price characteristic function is therefore
+\begin{equation}\label{eq:cf-full}
+ \phi_{\log S_T}(u;T)
+ =e^{\mathrm{i}u[\log S_0+(r-q)T]}\phi_Y(u;T).
+\end{equation}
+
+Two immediate checks should be automated:
+\[
+ \phi_Y(0;T)=1,
+ \qquad
+ \phi_Y(-\mathrm{i};T)=\E[e^{Y_T}]=1.
+\]
+The second equality is the forward-martingale condition because
+$S_T=F_{0,T}e^{Y_T}$.
+
+Other useful properties follow from $Y_T$ being real:
+\begin{equation}
+ \phi_Y(-u;T)=\overline{\phi_Y(u;T)},
+ \qquad |\phi_Y(u;T)|\le1\quad(u\in\R).
+\end{equation}
+The bar denotes complex conjugation. Violating conjugate symmetry on a real
+frequency grid indicates an algebraic, branch or vectorisation error. The
+inequality does not necessarily apply at the shifted complex argument
+$u-\mathrm{i}/2$ because that value contains an exponential moment.
+
+\subsection{Recovering moments and cumulants}
+
+Define the log characteristic function $K(u)=\log\phi_Y(u)$. Its derivatives
+at zero encode cumulants:
+\begin{equation}
+ \E[Y_T]=\frac{K'(0)}{\mathrm{i}},
+ \qquad
+ \Var(Y_T)=-K''(0).
+\end{equation}
+The first cumulant is not generally $-\tfrac12\theta T$. From
+\eqref{eq:centered-return-integral},
+\begin{equation}
+ \E[Y_T]=-\frac12\E[I_T]
+ =-\frac12\left[
+ \theta T+(v_0-\theta)\frac{1-e^{-\kappa T}}{\kappa}
+ \right],
+ \label{eq:first-cumulant-correct}
+\end{equation}
+because the stochastic integral has mean zero. This provides another audit of
+the characteristic function and is important when cumulants are used to choose
+a truncation interval for COS pricing.
+
+\subsection{Complex square roots and logarithms}
+
+Every non-zero complex number has two square roots. Software returns a
+principal branch, but the Riccati expression also contains a complex logarithm,
+whose value can jump by multiples of $2\pi\mathrm{i}$ across a branch cut. An
+inconsistent choice can make an otherwise smooth integrand discontinuous.
+
+The formulation above uses $e^{-dT}$ and the ratio $g=(b-d)/(b+d)$ with
+$\RePart(d)\ge0$. This is commonly associated with the ``Little Heston Trap''
+or Gatheral-style stable representation. The important engineering principle
+is not the label: it is that the square-root and logarithm conventions remain
+algebraically consistent for every frequency, maturity and parameter vector.
+
+To see the practical problem, recall that the principal logarithm has an
+imaginary part in $(-\pi,\pi]$. If its argument crosses the negative real axis
+as $u$ moves across a grid, the reported phase jumps by approximately
+$2\pi$. Exponentiation may hide some jumps, but derivatives and numerical
+integration can still become discontinuous. A stable implementation should
+plot the real and imaginary parts of $d$, $g$, the logarithm and the final
+integrand for difficult maturities and parameter vectors.
+
+Near special values such as $u=0$, expressions can also suffer cancellation:
+$1-e^{-dT}$ subtracts two nearby numbers. Numerically stable functions such as
+\texttt{expm1} and \texttt{log1p} can improve accuracy, provided their complex
+branches remain consistent. Stability is not achieved by inserting a small
+arbitrary constant into denominators; such a change alters the formula and can
+damage analytic identities.
+
+\begin{summarybox}
+The Heston model is affine: after applying the exponential-affine ansatz, the
+two-dimensional backward equation reduces to one Riccati ODE and one linear
+ODE. Their solution gives the characteristic function of the centred log
+forward return. The random variable represented by that characteristic
+function must be stated explicitly; the full log price, the spot log return
+and the centred forward log return differ by deterministic phase factors.
+Stable use of the formula also requires a consistent complex square-root and
+logarithm convention.
+\end{summarybox}
+
+\chapter{Fourier valuation and numerical integration}
+
+\section{Lewis Fourier pricing with the correct convention}
+
+\subsection{Why use Fourier inversion?}
+
+The density of $S_T$ is not available as a simple elementary formula, but its
+characteristic function is. Fourier pricing transfers the calculation from the
+unknown density to the known characteristic function. The payoff is not square
+integrable without modification, so the Lewis representation evaluates the
+characteristic function at the shifted argument $u-\mathrm{i}/2$. This shift is
+equivalent to damping the payoff enough to make the transform integrable.
+
+The advantage is computational. For a fixed maturity and parameter vector,
+the characteristic function is evaluated on one frequency grid. Different
+strikes then enter mainly through the inexpensive phase factor
+$e^{-\mathrm{i}uk}$. A direct numerical integration over a terminal density or
+a Monte Carlo simulation would repeat substantially more work for each strike.
+
+Fourier inversion does not remove numerical approximation. It replaces an
+unknown density by a known transform and leaves a one-dimensional oscillatory
+integral. The method is powerful because the transform is analytic, the
+dimension is low and the same grid can be reused across strikes.
+
+\subsection{Deriving the Lewis payoff identity}
+
+The pricing formula can be derived from one elementary integral. For
+$a>0$,
+\begin{equation}
+ \int_0^\infty\frac{\cos(ux)}{u^2+a^2}\dd u
+ =\frac{\pi}{2a}e^{-a|x|}.
+ \label{eq:cosine-kernel}
+\end{equation}
+This identity can be proved by contour integration, or taken as the cosine
+transform of an exponential function. Set $a=1/2$ to obtain
+\begin{equation}
+ \frac1\pi\int_0^\infty
+ \frac{\cos(ux)}{u^2+1/4}\dd u=e^{-|x|/2}.
+ \label{eq:half-cosine-kernel}
+\end{equation}
+Multiplying by $e^{x/2}$ gives
+\[
+ \frac{e^{x/2}}\pi\int_0^\infty
+ \frac{\cos(ux)}{u^2+1/4}\dd u
+ =e^{(x-|x|)/2}
+ =\begin{cases}1,&x\ge0,\\ e^x,&x<0.\end{cases}
+\]
+Therefore, for every real $x$,
+\begin{equation}
+ (e^x-1)^+
+ =e^x-\frac{e^{x/2}}\pi\int_0^\infty
+ \frac{\cos(ux)}{u^2+1/4}\dd u.
+ \label{eq:lewis-payoff-identity}
+\end{equation}
+This can be checked without any transform theory. If $x\ge0$, the integral
+term equals 1 and the right side is $e^x-1$. If $x<0$, the integral term equals
+$e^x$ and the right side is zero.
+
+Now set
+\begin{equation}
+ x=\log(S_T/K)=Y_T-k,
+ \qquad k=\log(K/F_{0,T}).
+\end{equation}
+Because $S_T=Ke^x$, multiplying \eqref{eq:lewis-payoff-identity} by $K$ gives
+\begin{equation}
+ (S_T-K)^+=S_T-\frac{\sqrt{S_TK}}\pi
+ \int_0^\infty\frac{\cos(u\log(S_T/K))}{u^2+1/4}\dd u.
+ \label{eq:terminal-payoff-fourier}
+\end{equation}
+Take a discounted risk-neutral expectation. The first term becomes
+\[
+ e^{-rT}\E^\Q[S_T]=e^{-rT}F_{0,T}=S_0e^{-qT}.
+\]
+For the second term, use $S_T=F_{0,T}e^{Y_T}$ and
+$\cos z=\RePart(e^{\mathrm{i}z})$:
+\begin{align*}
+ &\E^\Q\left[\sqrt{S_TK}
+ \cos\{u\log(S_T/K)\}\right]\\
+ &\quad=\sqrt{F_{0,T}K}\,
+ \RePart\left[e^{-\mathrm{i}uk}
+ \E^\Q\{e^{(1/2+\mathrm{i}u)Y_T}\}\right]\\
+ &\quad=\sqrt{F_{0,T}K}\,
+ \RePart\left[e^{-\mathrm{i}uk}
+ \phi_Y(u-\mathrm{i}/2;T)\right].
+\end{align*}
+The last equality follows because
+$\mathrm{i}(u-\mathrm{i}/2)=\mathrm{i}u+1/2$. Finally,
+\[
+ e^{-rT}\sqrt{F_{0,T}K}
+ =\sqrt{S_0K}\,e^{-(r+q)T/2}.
+\]
+Substitution yields the formula below. Every phase and discount factor follows
+from this calculation; none is a cosmetic convention.
+
+\subsection{The pricing formula}
+
+For the centred-return CF \eqref{eq:cf-centered}, define
+$k=\log(K/F_{0,T})$. The European call price is
+\begin{equation}\label{eq:lewis-correct}
+\boxed{
+C_0=S_0e^{-qT}
+-\frac{\sqrt{S_0K}\,e^{-(r+q)T/2}}{\pi}
+\int_0^\infty
+\RePart\left[
+\frac{e^{-\mathrm{i}uk}\phi_Y(u-\mathrm{i}/2;T)}{u^2+1/4}
+\right]\dd u.}
+\end{equation}
+
+The formula can also be read in forward units. Since
+$e^{-rT}F_{0,T}=S_0e^{-qT}$,
+\begin{equation}
+C_0=e^{-rT}\left[F_{0,T}
+-\frac{\sqrt{F_{0,T}K}}{\pi}
+\int_0^\infty\RePart\left(
+\frac{e^{-\mathrm{i}u\log(K/F_{0,T})}
+\phi_Y(u-\mathrm{i}/2;T)}{u^2+1/4}
+\right)\dd u\right].
+\end{equation}
+
+Each factor now has a clear origin:
+\begin{itemize}
+  \item $e^{-rT}$ discounts a time-$T$ value;
+  \item $F_{0,T}$ centres moneyness on the forward, not spot;
+  \item $e^{-\mathrm{i}u\log(K/F)}$ introduces strike dependence;
+  \item $u-\mathrm{i}/2$ supplies the payoff damping;
+  \item $u^2+1/4$ is the transformed-payoff denominator;
+  \item the real part is taken because the option price is real.
+\end{itemize}
+
+\begin{warningbox}
+If $\phi_Y$ is used, replacing $e^{-(r+q)T/2}$ by $e^{-rT}$ and replacing
+$\log(K/F)$ by $\log(K/S_0)$ is not an innocent notation change. It mixes a
+centred-return characteristic function with a full-log-price pricing formula.
+\end{warningbox}
+
+\subsection{Economic and algebraic checks on the formula}
+
+The call should satisfy
+\begin{equation}
+ \max(S_0e^{-qT}-Ke^{-rT},0)\le C_0\le S_0e^{-qT}.
+\end{equation}
+As $K\downarrow0$, the right to buy almost for free approaches the prepaid
+forward value $S_0e^{-qT}$. As $K\uparrow\infty$, the call approaches zero.
+As $T\downarrow0$, it approaches $(S_0-K)^+$. These are useful limiting tests,
+although numerical Fourier integration becomes more demanding at extremely
+small maturities because the terminal distribution is highly concentrated.
+
+Put--call parity supplies another check. A European put with the same strike
+and maturity satisfies
+\begin{equation}
+ C_0-P_0=S_0e^{-qT}-Ke^{-rT}.
+\end{equation}
+It is usually more accurate to price one option type with the stable transform
+formula and obtain the other by parity than to subtract two large noisy terms
+inside separate integrals.
+
+\begin{checkpointbox}
+The shifted argument $u-\mathrm{i}/2$ is not an arbitrary Heston convention. It
+appears because the payoff identity contains $e^{Y_T/2}$. The denominator
+$u^2+1/4$ comes from the cosine transform with $a=1/2$. The forward phase
+appears because $\log(S_T/K)=Y_T-\log(K/F_{0,T})$.
+\end{checkpointbox}
+
+\section{Numerical integration and error control}
+
+The integral in \eqref{eq:lewis-correct} is infinite and must be approximated.
+There are two separate errors:
+\begin{enumerate}
+  \item \emph{truncation error} from replacing $[0,\infty)$ by $[0,u_{\max}]$;
+  \item \emph{quadrature error} from approximating the finite-interval
+        integral by a weighted sum.
+\end{enumerate}
+Increasing the number of nodes reduces quadrature error but does not
+automatically reduce truncation error.
+
+Define the real integrand
+\begin{equation}
+ f(u;K,T,p)=\RePart\left[
+ \frac{e^{-\mathrm{i}uk}\phi_Y(u-\mathrm{i}/2;T,p)}{u^2+1/4}
+ \right].
+ \label{eq:real-lewis-integrand}
+\end{equation}
+The exact integral is $I=\int_0^\infty f(u)\dd u$. If $I_{N,U}$ is a
+quadrature approximation on $[0,U]$, then
+\begin{equation}
+ I-I_{N,U}
+ =\underbrace{\int_U^\infty f(u)\dd u}_{\text{truncation error}}
+ +\underbrace{\left(\int_0^U f(u)\dd u-I_{N,U}\right)}_{
+ \text{quadrature error}}.
+ \label{eq:error-decomposition}
+\end{equation}
+This decomposition is exact. A convergence experiment that varies only $N$
+investigates only the second term.
+
+\subsection{Trapezoidal rule}
+
+For nodes $u_j=jh$, $j=0,\ldots,N-1$, with
+$h=u_{\max}/(N-1)$,
+\begin{equation}
+ \int_0^{u_{\max}}f(u)\dd u
+ \approx h\left[\frac12f(u_0)+\sum_{j=1}^{N-2}f(u_j)
+ +\frac12f(u_{N-1})\right].
+\end{equation}
+The Lewis integrand is finite at $u=0$ because the denominator equals $1/4$
+and the shifted characteristic function is finite. The grid should therefore
+include zero. Starting at a positive epsilon silently omits a non-zero area.
+
+If $f$ has a continuous second derivative on $[0,U]$, the composite
+trapezoidal error obeys the bound
+\begin{equation}
+ \left|\int_0^Uf(u)\dd u-I_{N,U}\right|
+ \le\frac{Uh^2}{12}\max_{0\le u\le U}|f''(u)|.
+\end{equation}
+This explains the usual second-order convergence as $h$ is halved. The bound
+can be pessimistic, and oscillatory cancellation can make observed convergence
+irregular, but it clarifies that the rule depends on smoothness as well as the
+number of nodes.
+
+For a small omitted lower interval $[0,\varepsilon]$, continuity gives
+\begin{equation}
+ \int_0^\varepsilon f(u)\dd u
+ =\varepsilon f(0)+O(\varepsilon^2).
+\end{equation}
+The error is therefore generally first order in $\varepsilon$, not exactly
+zero. Agreement between two methods that both start at $\varepsilon$ cannot
+detect it.
+
+\subsection{Gauss--Legendre rule}
+
+Gauss--Legendre quadrature chooses nodes $x_j$ and weights $w_j$ on $[-1,1]$
+so that polynomials up to high degree are integrated exactly. Map them to
+$[0,u_{\max}]$ by
+\[
+ u_j=\frac{u_{\max}}2(x_j+1),\qquad
+ \widetilde w_j=\frac{u_{\max}}2w_j.
+\]
+Then
+\[
+ \int_0^{u_{\max}}f(u)\dd u\approx
+ \sum_{j=1}^n\widetilde w_j f(u_j).
+\]
+Two quadrature methods must be compared on exactly the same integration
+interval. Comparing Gauss--Legendre on $[0,u_{\max}]$ with trapezoidal
+integration on $[\varepsilon,u_{\max}]$ confounds method error with the
+deliberately omitted interval.
+
+An $n$-node Gauss--Legendre rule integrates polynomials of degree at most
+$2n-1$ exactly. The Lewis integrand is not a polynomial, but smooth functions
+can be approximated by polynomials, so high-order convergence is often rapid.
+The nodes exclude both endpoints. That is harmless because the weights
+approximate the whole closed interval; it is not equivalent to manually
+starting the integral at a positive epsilon.
+
+The nodes and weights depend only on $n$ and $U$, so they should be computed
+once and reused. For each maturity, evaluate $\phi_Y(u_j-\mathrm{i}/2)$ once.
+For many strikes, form a matrix of phase factors
+$e^{-\mathrm{i}u_jk_\ell}$ and apply the same weighted sum. This separation
+improves speed without changing the mathematics.
+
+\subsection{Choosing the upper cutoff}
+
+The factor $(u^2+1/4)^{-1}$ decays quadratically, and the characteristic
+function usually supplies additional decay. The rate depends on maturity and
+parameters. Short maturities and extreme parameter vectors can require a wider
+frequency range. There is no universal cutoff that is safe for every
+calibration iterate.
+
+A practical cutoff study fixes a sufficiently fine quadrature rule and compares
+$U,2U,4U$. The price difference must be assessed in economically relevant
+units. An absolute error of $10^{-6}$ may be negligible for a price near 10 but
+material when implied volatility inversion is ill-conditioned in a far wing.
+The cutoff should be stress-tested over the entire admissible parameter region,
+not only at the final fitted vector.
+
+An alternative maps the infinite interval to a finite one, for example
+$u=x/(1-x)$ with $x\in[0,1)$. The Jacobian contributes
+$\dd u=\dd x/(1-x)^2$. Such transformations avoid an explicit cutoff but can
+concentrate oscillations near $x=1$ and do not eliminate quadrature error.
+
+\subsection{A defensible convergence study}
+
+A convergence table should vary both $N$ and $u_{\max}$, cover several strikes,
+maturities and parameter sets, and compare against an independent reference.
+Useful checks include:
+\begin{itemize}
+  \item successive-grid differences as $N$ increases;
+  \item successive-cutoff differences as $u_{\max}$ increases;
+  \item agreement between trapezoidal and Gauss--Legendre methods;
+  \item agreement with the Black--Scholes limit;
+  \item agreement with an independently implemented Heston pricer.
+\end{itemize}
+
+A useful table has rows for $U$ and columns for $N$. Each cell contains the
+price and perhaps its difference from the finest independent reference. Read
+across a row to assess quadrature convergence at fixed cutoff. Read down a
+column to assess truncation. If values stabilise across columns but move down
+the rows, the grid is fine and the cutoff is too small. If they stabilise down
+the rows but move across columns, the cutoff is adequate and the grid is too
+coarse.
+
+Convergence should be tested on at least an in-the-money, at-the-money and
+out-of-the-money strike; a short, medium and long maturity; and both benign and
+difficult parameter sets. The most accurate setting for one option is not
+necessarily adequate for all quotes encountered during optimisation.
+
+\subsection{How pricing error enters calibration}
+
+Let the numerical price be
+$\widetilde C_i(p)=C_i(p)+\epsilon_i(p)$. Calibration sees
+$\widetilde C_i$, not the exact $C_i$. If $\epsilon_i(p)$ changes irregularly
+with parameters because of branch jumps, changing grids or failed integrals,
+the objective becomes noisy and gradient-based optimisation can fail. Even a
+smooth bias may shift the fitted parameters if it is comparable to bid--ask
+spreads.
+
+The pricing tolerance should therefore be tighter than the desired calibration
+tolerance. It is wasteful to integrate every price to machine precision, but
+it is unsafe to target a calibration RMSE of $10^{-5}$ with a pricer whose
+errors are of order $10^{-4}$. Numerical tolerances form a hierarchy: CF and
+quadrature error should be smaller than price residual tolerances, which should
+be interpreted relative to quote uncertainty.
+
+\begin{summarybox}
+Lewis pricing rewrites the call payoff as a stock term minus an integrable
+Fourier correction. For a centred-return characteristic function, the phase
+uses forward log-moneyness and the prefactor contains both the interest-rate
+and dividend discount factors. Numerical valuation then introduces two
+separate approximations: truncating the infinite interval and applying a
+finite quadrature rule. Grid refinement alone cannot detect a missing endpoint
+or an insufficient upper cutoff.
+\end{summarybox}
+
+\chapter{From option prices to calibration targets}
+
+\section{Black--Scholes implied volatility and vega}
+
+The Heston model is calibrated to option prices, but traders frequently quote
+those prices as Black--Scholes implied volatilities. Black--Scholes therefore
+plays two roles in this chapter: it is a limiting model against which the
+Heston pricer can be tested, and it is the coordinate system used to compare
+options with very different strikes and maturities.
+
+\subsection{Deriving the Black--Scholes call formula}
+
+Under the risk-neutral measure, the constant-volatility model is
+\begin{equation}
+ \frac{\dd S_t}{S_t}=(r-q)\dd t+\sigma_{\rm BS}\dd W_t.
+\end{equation}
+The geometric-Brownian-motion calculation from It\^o's formula gives
+\begin{equation}
+ S_T=S_0\exp\left\{
+ (r-q-\tfrac12\sigma_{\rm BS}^2)T
+ +\sigma_{\rm BS}\sqrt T\,Z\right\},
+ \qquad Z\sim N(0,1).
+ \label{eq:bs-terminal-stock}
+\end{equation}
+Write the payoff as
+\begin{equation}
+ (S_T-K)^+=S_T\one_{\{S_T>K\}}-K\one_{\{S_T>K\}}.
+\end{equation}
+The event $S_T>K$ is, after taking logarithms in
+\eqref{eq:bs-terminal-stock}, equivalent to
+\begin{equation}
+ Z>-d_2,
+ \qquad
+ d_2=\frac{\log(S_0/K)+(r-q-\tfrac12\sigma_{\rm BS}^2)T}
+ {\sigma_{\rm BS}\sqrt T}.
+\end{equation}
+Symmetry of the standard normal distribution gives
+$\Q(S_T>K)=\Phi(d_2)$. For the asset-weighted term, completing the square in
+the Gaussian density yields
+\begin{align}
+ \E^\Q[S_T\one_{\{S_T>K\}}]
+ =S_0e^{(r-q)T}\Phi(d_1),
+ \qquad d_1=d_2+\sigma_{\rm BS}\sqrt T.
+\end{align}
+Discounting both terms gives the formula below.
+
+For dividend yield $q$ and volatility $\sigma_{\mathrm{BS}}>0$, the
+Black--Scholes call price is
+\begin{align}
+C_{\mathrm{BS}}&=S_0e^{-qT}\Phi(d_1)-Ke^{-rT}\Phi(d_2),\label{eq:bs-call}\\
+d_1&=\frac{\log(S_0/K)+(r-q+\tfrac12\sigma_{\mathrm{BS}}^2)T}
+{\sigma_{\mathrm{BS}}\sqrt T},\qquad
+d_2=d_1-\sigma_{\mathrm{BS}}\sqrt T.
+\end{align}
+Here $\Phi$ is the standard normal cumulative distribution function and
+$\varphi$ will denote its density.
+
+The terms have a useful probability interpretation. The quantity
+$\Phi(d_2)$ is the risk-neutral probability of exercise. The factor
+$\Phi(d_1)$ is the corresponding probability under the asset or share measure.
+They are different because states with large $S_T$ receive more weight in the
+stock term.
+
+The no-arbitrage bounds are
+\begin{equation}
+ \max(S_0e^{-qT}-Ke^{-rT},0)\le C_0\le S_0e^{-qT}.
+\end{equation}
+For an admissible observed price, implied volatility is the value
+$\sigma_{\mathrm{imp}}$ satisfying
+\[
+C_{\mathrm{BS}}(\sigma_{\mathrm{imp}})=C_{\mathrm{observed}}.
+\]
+There is no general elementary inverse, so a bracketed root finder such as
+Brent's method is used.
+
+\subsection{Existence and uniqueness of implied volatility}
+
+For $T>0$ and non-degenerate inputs, the Black--Scholes call is continuous and
+strictly increasing in $\sigma_{\rm BS}$ because vega is positive. Its limit as
+$\sigma\downarrow0$ is the discounted intrinsic bound and its limit as
+$\sigma\uparrow\infty$ is $S_0e^{-qT}$. Therefore every price strictly between
+the two bounds has a unique positive implied volatility.
+
+This statement also explains failure cases. A price below the lower bound or
+above the upper bound has no Black--Scholes implied volatility. A price
+numerically equal to a bound corresponds to a limiting volatility and is
+ill-conditioned. The inversion routine should reject impossible prices rather
+than return an arbitrary cap or a complex number.
+
+\begin{examplebox}
+For $S_0=100$, $K=100$, $r=1\%$, $q=0$, $T=1$ and
+$\sigma_{\rm BS}=20\%$, the formula gives approximately $8.4333$. This number
+is a valuable Heston unit test: set $v_0=\theta=0.04$, make vol-of-vol very
+small and set $\rho=0$. The Heston price should approach $8.4333$.
+\end{examplebox}
+
+Vega is the derivative of the Black--Scholes price with respect to volatility:
+\begin{equation}\label{eq:vega}
+ \nu_{\mathrm{BS}}=\frac{\partial C_{\mathrm{BS}}}{\partial\sigma}
+ =S_0e^{-qT}\varphi(d_1)\sqrt T.
+\end{equation}
+Despite its name, vega is not a Greek letter. It measures price sensitivity
+per unit change in volatility.
+
+To differentiate the price, one could differentiate every occurrence of
+$d_1$ and $d_2$. The resulting terms simplify because
+\begin{equation}
+ S_0e^{-qT}\varphi(d_1)=Ke^{-rT}\varphi(d_2).
+\end{equation}
+All derivatives involving $\partial d_1/\partial\sigma$ and
+$\partial d_2/\partial\sigma$ cancel except the expression in
+\eqref{eq:vega}. Since $\varphi(d_1)>0$ and $T>0$, vega is positive, proving
+the monotonicity used for implied-volatility uniqueness.
+
+If volatility is represented as a decimal, vega is price change per unit
+volatility. Market reports sometimes quote vega per one volatility point, in
+which case \eqref{eq:vega} is divided by 100. A calibration must use one unit
+convention consistently.
+
+By first-order Taylor expansion,
+\begin{equation}\label{eq:price-iv-linear}
+ C_{\mathrm{model}}-C_{\mathrm{market}}
+ \approx \nu_{\mathrm{market}}
+ (\sigma_{\mathrm{model}}-\sigma_{\mathrm{market}}).
+\end{equation}
+This identity explains the standard vega-normalised price residual.
+
+The approximation is local. It is accurate when model and market prices are
+close and vega does not change much between their implied volatilities. Far
+from the solution, the exact volatility difference can differ materially from
+price error divided by one fixed vega.
+
+\subsection{A robust implied-volatility inversion}
+
+A reliable routine proceeds as follows.
+
+\begin{enumerate}
+  \item Check $S_0,K,T>0$ and compute the no-arbitrage bounds.
+  \item Reject the price if it lies outside the bounds by more than a documented
+        numerical tolerance.
+  \item Choose a volatility bracket, for example $[10^{-8},5]$, and verify that
+        the Black--Scholes pricing error changes sign across it.
+  \item Use bisection or Brent's method until both the volatility interval and
+        pricing error meet their tolerances.
+  \item Substitute the returned volatility back into Black--Scholes and report
+        the repricing error.
+\end{enumerate}
+
+Newton's method can be faster but divides by vega. In deep wings or close to
+expiry, vega can be tiny and a Newton step can leave the admissible interval.
+A bracketed method is slower per scalar inversion but much harder to break. A
+hybrid method can retain a bracket while accepting safe Newton steps.
+
+\section{Calibration objectives: what exactly is minimised?}
+
+Let $i=1,\ldots,m$ index option quotes and let
+$p=(v_0,\kappa,\theta,\sigma,\rho)$ be the Heston parameters. A nonlinear
+least-squares solver minimises
+\begin{equation}
+ \mathcal L(p)=\frac12\sum_{i=1}^m r_i(p)^2.
+\end{equation}
+The residual definition determines the economic meaning of the fit.
+
+Geometrically, calibration seeks the point on the five-dimensional model
+surface $\{\mathcal P(p):p\in\mathcal A\}\subset\R^m$ that is closest to the
+market vector under the distance implied by the residuals. Changing weights
+changes the geometry and can change the nearest point. There is no objective
+that is universally correct independently of the intended use.
+
+\subsection{Preparing the quote set}
+
+Before choosing a loss, define exactly what constitutes one observation. A
+minimum quote record contains valuation time, spot, strike, maturity, option
+type, bid, ask, rate and dividend or forward input. The usual mid price is
+$(C^{\rm bid}+C^{\rm ask})/2$, but the mid is not necessarily executable.
+
+Common data checks include:
+\begin{itemize}
+  \item positive strike and maturity;
+  \item bid no greater than ask;
+  \item no-arbitrage price bounds and put--call parity;
+  \item consistent timestamps for spot, options and rates;
+  \item removal or separate treatment of zero bids, crossed markets and stale
+        quotes;
+  \item a documented choice between calls, puts or out-of-the-money options.
+\end{itemize}
+
+Using out-of-the-money calls for high strikes and puts for low strikes often
+reduces subtraction of large intrinsic values. Put prices can be converted to
+synthetic calls by parity before applying a call pricer, provided all carry
+inputs use the same convention.
+
+\subsection{Price-space residuals}
+
+Unweighted price residuals are
+\[
+ r_i=C_i^{\mathrm{Heston}}(p)-C_i^{\mathrm{market}}.
+\]
+They give more influence to expensive options. A vega-normalised price
+residual is
+\begin{equation}\label{eq:vega-price-resid}
+ r_i(p)=\frac{C_i^{\mathrm{Heston}}(p)-C_i^{\mathrm{market}}}
+ {\nu_i^{\mathrm{market}}}.
+\end{equation}
+By \eqref{eq:price-iv-linear}, this approximately measures an implied-volatility
+error while avoiding implied-volatility inversion inside each solver step.
+
+The units clarify the difference. An unweighted price residual is measured in
+currency units. Dividing by vega measured as currency per unit volatility
+produces a residual in volatility units. Squaring and summing price residuals
+therefore targets currency RMSE, while squaring and summing vega-normalised
+residuals approximately targets volatility RMSE.
+
+Relative price error,
+$(C^{\rm model}-C^{\rm market})/C^{\rm market}$, is usually unstable for cheap
+options because a small denominator creates a large weight. It may be
+meaningful for some applications, but it should not be used merely because it
+makes errors dimensionless.
+
+\subsection{Implied-volatility-space residuals}
+
+If both market and model prices are converted to implied volatilities, use
+\begin{equation}\label{eq:iv-resid}
+ r_i(p)=\sigma_i^{\mathrm{model}}(p)-\sigma_i^{\mathrm{market}},
+\end{equation}
+or divide by an estimated quote uncertainty such as the bid--ask spread in
+volatility units. This directly matches market quoting conventions.
+
+\begin{warningbox}
+Do not divide an implied-volatility error by Black--Scholes vega. Vega already
+converts price differences into approximate volatility differences. Applying it
+again overweights low-vega options and produces a residual with unclear units.
+\end{warningbox}
+
+\subsection{Bid--ask and statistical weights}
+
+A bid quote is the price at which a dealer is willing to buy; an ask quote is
+the price at which the dealer is willing to sell. Their difference is the
+bid--ask spread. Quotes with wide spreads are less precisely observed. A
+statistical objective can use
+\[
+ r_i=\frac{C_i^{\mathrm{model}}-C_i^{\mathrm{mid}}}{s_i},
+\]
+where $s_i$ is a price uncertainty scale. Such weighting should be justified by
+the data-generating interpretation, not chosen only because it improves a plot.
+
+If $s_i$ is a genuine standard deviation of independent Gaussian observation
+error, then minimising $\sum r_i^2$ is maximum likelihood. Bid--ask half-width
+is not automatically a standard deviation, but it is a defensible liquidity
+scale. A practical floor on $s_i$ prevents an accidentally tiny spread from
+giving one quote overwhelming influence; the floor must be reported.
+
+Another approach is an interval loss. Define zero residual when the model price
+lies inside $[C_i^{\rm bid},C_i^{\rm ask}]$ and distance to the nearest boundary
+outside it. This asks whether the model is consistent with executable quote
+uncertainty rather than forcing it to the mid. The loss has a flat region, so
+parameter identification may become even weaker; that is an honest reflection
+of the data.
+
+\subsection{Robust losses and outliers}
+
+Least squares gives quadratic influence to large residuals. A single bad quote
+can dominate. A robust loss replaces $r_i^2/2$ by a function that grows more
+slowly in the tails. The Huber loss with threshold $c$ is
+\begin{equation}
+ \ell_c(r)=
+ \begin{cases}
+ \tfrac12r^2,&|r|\le c,\\
+ c|r|-\tfrac12c^2,&|r|>c.
+ \end{cases}
+\end{equation}
+It is quadratic near zero and linear for large errors. Robustification is not
+a substitute for quote cleaning: persistent residual patterns may reveal model
+misspecification rather than isolated outliers.
+
+\subsection{Comparing objectives responsibly}
+
+Two calibrations fitted under different residual definitions should be
+compared in common reporting units. For each fit, report at least price errors,
+implied-volatility errors and errors relative to bid--ask spreads by strike and
+maturity. An objective can look excellent in its own weighted units while
+producing unacceptable economic errors elsewhere.
+
+Aggregate RMSE also hides structure. A heat map may show that errors are
+systematically positive at short low strikes and negative at long high strikes.
+Such a pattern is evidence about model limitations or convention errors even
+when the average error is small.
+
+\begin{summarybox}
+Implied volatility is a change of coordinates from price space to the market's
+usual quoting space. Vega is the local conversion factor between the two. A
+price error divided once by Black--Scholes vega is approximately an implied-
+volatility error; an actual implied-volatility error must not be divided by
+vega again. The residual definition fixes the units, weighting and practical
+meaning of the calibration objective.
+\end{summarybox}
+
+\chapter{Sensitivity analysis and nonlinear optimisation}
+
+\section{Jacobians and parameter sensitivities}
+
+The Jacobian is the $m\times5$ matrix
+\[
+ J_{ij}=\frac{\partial r_i}{\partial p_j}.
+\]
+Row $i$ describes how one quote residual responds to all parameters. Column
+$j$ describes how the whole fitted surface responds to parameter $p_j$. The
+Jacobian is simultaneously a computational object for the optimiser and an
+economic object for sensitivity and identification analysis.
+
+For raw price residuals,
+\begin{equation}
+ J_{ij}=\frac{\partial C_i^{\rm Heston}}{\partial p_j}.
+\end{equation}
+For the vega-normalised price residual \eqref{eq:vega-price-resid}, market vega
+is fixed, so
+\begin{equation}
+ J_{ij}=\frac{1}{\nu_i^{\mathrm{market}}}
+ \frac{\partial C_i^{\mathrm{Heston}}}{\partial p_j}.
+\end{equation}
+For an implied-volatility residual, implicit differentiation of
+$C_{\mathrm{BS}}(\sigma_i^{\mathrm{model}})=C_i^{\mathrm{Heston}}$ gives
+\begin{equation}\label{eq:iv-jac}
+ J_{ij}=\frac{1}{\nu_i^{\mathrm{model}}}
+ \frac{\partial C_i^{\mathrm{Heston}}}{\partial p_j}.
+\end{equation}
+Market vega cannot replace model vega away from a perfect fit.
+
+The distinction follows directly from the chain rule. Market vega belongs to
+the fixed denominator of the approximate price-to-volatility residual. Model
+vega is the derivative of the Black--Scholes inverse map evaluated at the
+current model price. The two are equal only when the current model implied
+volatility equals the market implied volatility.
+
+Differentiating under the Lewis integral gives
+\begin{align}
+\frac{\partial C}{\partial p_j}
+=-\frac{\sqrt{S_0K}e^{-(r+q)T/2}}{\pi}
+\int_0^\infty\RePart\left[
+\frac{e^{-\mathrm{i}uk}}{u^2+1/4}
+\frac{\partial\phi_Y(u-\mathrm{i}/2;T)}{\partial p_j}
+\right]\dd u.
+\end{align}
+Since $\phi_Y=e^{C+Dv_0}$,
+\[
+ \frac{\partial\phi_Y}{\partial p_j}
+ =\phi_Y\frac{\partial(C+Dv_0)}{\partial p_j}.
+\]
+For example, $\partial\phi_Y/\partial v_0=D\phi_Y$. The other derivatives
+follow by differentiating $b,d,g,C,D$ with the chain rule.
+
+\subsection{The characteristic-function derivative chain}
+
+Write $H=C+Dv_0$, so $\phi_Y=e^H$. Then
+\begin{equation}
+ \partial_j\phi_Y=\phi_Y\partial_jH,
+ \qquad
+ \partial_jH=\partial_jC+v_0\partial_jD
+ +D\one_{\{p_j=v_0\}}.
+ \label{eq:cf-derivative-chain}
+\end{equation}
+The calculation can be organised as a directed chain
+\[
+ p_j\longrightarrow b,d,g
+ \longrightarrow D,C\longrightarrow H
+ \longrightarrow\phi_Y\longrightarrow C^{\rm Heston}.
+\]
+For the square root,
+\begin{equation}
+ \partial_j d=\frac{1}{2d}\partial_j
+ \left[b^2+\sigma^2(u^2+\mathrm{i}u)\right].
+ \label{eq:d-derivative}
+\end{equation}
+For the ratio $g=(b-d)/(b+d)$, the quotient rule gives
+\begin{equation}
+ \partial_jg=\frac{(\partial_jb-\partial_jd)(b+d)
+ -(b-d)(\partial_jb+\partial_jd)}{(b+d)^2}.
+\end{equation}
+The parameter derivatives entering \eqref{eq:d-derivative} begin with
+\begin{align*}
+ \partial_\kappa b&=1,&
+ \partial_\rho b&=-\sigma\mathrm{i}u,&
+ \partial_\sigma b&=-\rho\mathrm{i}u,\\
+ \partial_{v_0}b&=0,&
+ \partial_\theta b&=0.
+\end{align*}
+The remaining differentiation of $D$ and $C$ is lengthy but mechanical. In
+software, the algebra should be split into named intermediate variables so
+each derivative can be compared with finite differences. A single opaque
+expression is difficult to audit and easy to break.
+
+Differentiation under the integral requires regularity: the integrand
+derivative must exist and be dominated by an integrable function in the
+parameter neighbourhood of interest. In practice, stable branches and bounded
+parameter regions are essential. A formal analytic derivative of a function
+with numerical branch jumps is not a useful calibration Jacobian.
+
+Finite differences provide an independent audit:
+\[
+ \frac{\partial r}{\partial p_j}\approx
+ \frac{r(p+h_je_j)-r(p-h_je_j)}{2h_j}.
+\]
+The step $h_j$ should scale with the parameter. An analytic Jacobian should be
+tested at several points, especially far from the optimum, not only where model
+and market vegas coincide.
+
+\subsection{Choosing finite-difference steps}
+
+The central difference has truncation error of order $h_j^2$, but rounding and
+pricing noise grow as $h_j$ becomes too small. A practical choice is
+\begin{equation}
+ h_j=\eta\max(1,|p_j|),
+\end{equation}
+with several values of $\eta$, for example $10^{-4},10^{-5},10^{-6}$. A stable
+derivative should show a plateau across reasonable steps. For bounded
+parameters near an edge, use an admissible one-sided stencil or perturb in a
+transformed coordinate.
+
+The audit should compare columns using both absolute and relative error. A
+relative error is meaningless when the reference derivative is near zero, so
+use a scale such as
+\begin{equation}
+ \frac{|J^{\rm analytic}_{ij}-J^{\rm FD}_{ij}|}
+ {1+|J^{\rm FD}_{ij}|}.
+\end{equation}
+Test at random admissible points, near but not exactly on boundaries, at the
+initial guesses and at the solution. Agreement only at a perfect synthetic fit
+can conceal the market-vega/model-vega error discussed above.
+
+Automatic differentiation is another option, but complex square roots,
+logarithm branches and external quadrature routines need compatible derivative
+rules. It reduces hand algebra; it does not remove the need for an independent
+finite-difference audit.
+
+\section{Constrained nonlinear least squares}
+
+\subsection{Why the problem is nonlinear}
+
+The parameters appear inside a complex square root, logarithm, exponential and
+integral. The residual vector is therefore not linear in $p$. Moreover,
+$v_0,\kappa,\theta,\sigma$ must be positive and $-1<\rho<1$.
+
+One may impose explicit bounds, for example with a trust-region reflective
+solver, or transform unconstrained variables:
+\[
+ v_0=e^{x_1},\quad \kappa=e^{x_2},\quad \theta=e^{x_3},\quad
+ \sigma=e^{x_4},\quad \rho=\tanh(x_5).
+\]
+Transformations guarantee admissibility but can worsen scaling when exponentials
+become extreme. Bounds are transparent but must be economically justified.
+
+Typical admissibility conditions are
+\begin{equation}
+ v_0>0,\quad\kappa>0,\quad\theta>0,\quad\sigma>0,
+ \quad -1<\rho<1.
+\end{equation}
+These are mathematical conditions, not sufficient economic bounds. Allowing
+$\kappa$ to range from $10^{-6}$ to $10^6$ may be technically positive but
+creates radically different time scales and severe numerical conditioning.
+Bounds should be wide enough not to manufacture the answer and narrow enough
+to exclude regimes that are numerically meaningless for the quote set.
+
+If transformed variables $x$ are used, the optimiser needs
+\begin{equation}
+ \frac{\partial r}{\partial x_j}
+ =\frac{\partial r}{\partial p_j}\frac{\partial p_j}{\partial x_j}.
+\end{equation}
+For $v_0=e^{x_1}$ the multiplier is $v_0$; for
+$\rho=\tanh x_5$ it is $1-\rho^2$. Near $|\rho|=1$, this derivative is tiny,
+so the transform can make movement in correlation artificially slow.
+
+The Feller condition may be imposed, penalised or merely reported. Each choice
+has consequences. A hard constraint can exclude empirically useful price
+surfaces; no constraint can allow a boundary-attainable variance process;
+a penalty trades fit against a user-chosen scale. The report must say which
+choice was made.
+
+\subsection{Gauss--Newton and Levenberg--Marquardt}
+
+At a current parameter vector $p$, linearise
+\[
+ r(p+\delta)\approx r(p)+J(p)\delta.
+\]
+Minimising the squared norm of this approximation gives the Gauss--Newton
+normal equations
+\begin{equation}
+ J^\top J\,\delta=-J^\top r.
+\end{equation}
+
+To see this, substitute the linearisation into the local objective:
+\begin{align*}
+ m(\delta)
+ &=\frac12\lVert r+J\delta\rVert_2^2\\
+ &=\frac12r^\top r+\delta^\top J^\top r
+ +\frac12\delta^\top J^\top J\delta.
+\end{align*}
+Differentiating with respect to $\delta$ gives
+$\nabla m=J^\top r+J^\top J\delta$. Setting this to zero yields the normal
+equations.
+
+For the exact nonlinear least-squares objective,
+\begin{align}
+ \nabla\mathcal L(p)&=J^\top r,\\
+ \nabla^2\mathcal L(p)&=J^\top J
+ +\sum_{i=1}^m r_i\nabla^2r_i.
+ \label{eq:nls-hessian}
+\end{align}
+Gauss--Newton drops the second term. This is reasonable near a good fit where
+the residuals are small, or when residual curvature is modest. Far from the
+solution it can be inaccurate.
+
+Although the normal equations are convenient on paper, directly forming
+$J^\top J$ squares the condition number. A numerical implementation should
+prefer a QR or singular-value factorisation when conditioning is poor. With
+only five parameters the extra cost is negligible relative to option pricing.
+If $J^\top J$ is nearly singular, the step can be unstable. Levenberg--Marquardt
+adds damping:
+\begin{equation}\label{eq:lm-step}
+ (J^\top J+\lambda D)\delta=-J^\top r,
+\end{equation}
+where $\lambda>0$ and $D$ is usually the identity or a diagonal scaling matrix.
+Large $\lambda$ produces a cautious gradient-descent-like step; small $\lambda$
+approaches Gauss--Newton.
+
+The damping parameter should adapt. After proposing a step, compare the actual
+loss reduction with the reduction predicted by the local model. If they agree,
+the local approximation is trustworthy and $\lambda$ can be reduced. If the
+actual loss barely improves or increases, reject or shorten the step and
+increase $\lambda$. A fixed damping value sacrifices this feedback.
+
+A trust-region method instead limits the step to a region where the local
+linear or quadratic model is considered reliable. The reflective variant can
+handle box bounds. Neither method guarantees the global minimum.
+
+In a trust-region method, the step solves approximately
+\begin{equation}
+ \min_\delta \frac12\lVert r+J\delta\rVert^2
+ \quad\text{subject to}\quad\lVert D\delta\rVert\le\Delta,
+\end{equation}
+where $D$ scales parameters and $\Delta$ is the trust radius. The radius grows
+when the model predicts reality well and shrinks when it does not. Reflective
+methods modify the path near bounds so trial points remain feasible.
+
+\subsection{Parameter scaling and stopping criteria}
+
+The five parameters have different natural magnitudes. Values such as
+$v_0=0.04$, $\kappa=2$, $\theta=0.04$, $\sigma=0.5$ and $\rho=-0.7$ should not
+be treated as coordinates with identical scale. Without scaling, a Euclidean
+step of size 0.1 is enormous for variance and modest for mean reversion.
+
+Supply characteristic scales $s_j$ and optimise in $p_j/s_j$, or use a
+Jacobian-based scaling matrix. Scaling affects the path and stopping rules, not
+the mathematical minimiser in exact arithmetic. It can determine whether the
+solver reaches that minimiser in finite precision.
+
+A solver can stop because the gradient is small, the step is small, the cost
+change is small, the evaluation limit is reached or an error occurs. These are
+not equivalent. A small step at an active bound may indicate a constrained
+solution; a small cost change on a penalty plateau may indicate failure. Always
+record the termination code, gradient norm, step norm, active bounds and number
+of price evaluations.
+
+\subsection{Multi-start calibration}
+
+Because different starting values can reach different local minima, run the
+local solver from several dispersed initial points and retain the best valid
+solution. A proper multi-start report includes initial parameters, final
+parameters, final cost, termination reason, number of evaluations and whether
+any bound is active.
+
+Uniform random sampling in raw parameter intervals is not always sensible.
+Positive scale parameters often benefit from log-scale sampling, and initial
+points should cover economically different regimes rather than cluster in the
+widest numerical interval.
+
+For example, sample $v_0,\theta,\kappa$ and $\sigma$ approximately uniformly
+in logarithmic coordinates when their bounds span orders of magnitude, and
+sample $\rho$ across economically distinct negative, near-zero and positive
+regions. Latin-hypercube or low-discrepancy designs cover a box more evenly
+than a small set of independent uniform draws.
+
+Multi-start results should be clustered by both parameter distance and fitted
+surface distance. Two solutions may be far apart in parameters but
+indistinguishable in prices. That is evidence of weak identification, not a
+reason to keep only the lower-cost vector and hide the alternative.
+
+\subsection{Global methods and hybrid strategies}
+
+Differential evolution, particle methods or other global optimisers can search
+widely, but each objective evaluation is expensive and no finite run proves a
+global optimum. A practical hybrid uses a moderate global or space-filling
+search to identify promising basins, then applies a derivative-based local
+solver. The final report must still document bounds, seed, evaluation budget
+and convergence diagnostics.
+
+\section{Identification and the meaning of a good fit}
+
+A parameter is identified if different values lead to distinguishable
+distributions, or in this finite calibration problem, distinguishable option
+surfaces. Heston parameters can compensate for each other. Short maturities are
+especially informative about $v_0$; long maturities help identify $\theta$ and
+$\kappa$; skew informs $\rho$; curvature informs $\sigma$, although these roles
+are not perfectly separable.
+
+Three meanings should be distinguished.
+\begin{itemize}
+  \item \emph{Structural identification} asks whether the full probability
+        distribution uniquely determines the parameters in an idealised model.
+  \item \emph{Local numerical identification} asks whether small parameter
+        changes near one fitted vector produce distinguishable changes in the
+        chosen residuals.
+  \item \emph{Practical identification} asks whether the finite, noisy quote
+        set distinguishes parameters at economically relevant precision.
+\end{itemize}
+A model can be structurally identifiable and still be practically weakly
+identified on three maturities with wide bid--ask spreads.
+
+Near a solution, singular values of the Jacobian quantify local information:
+\[
+ J=U\operatorname{diag}(s_1,\ldots,s_5)V^\top,
+ \qquad s_1\ge\cdots\ge s_5\ge0.
+\]
+A very small $s_5$ means some parameter combination changes the fitted surface
+very little. The corresponding right singular vector identifies the weakly
+determined direction.
+
+To see this, write a parameter perturbation as
+$\delta=\sum_{j=1}^5a_jv_j$, where $v_j$ is column $j$ of $V$. Then
+\begin{equation}
+ \lVert J\delta\rVert_2^2
+ =\sum_{j=1}^5s_j^2a_j^2.
+\end{equation}
+A component along $v_5$ is multiplied by the smallest singular value. If
+$s_5$ is close to zero, a large movement in that direction can create only a
+small first-order change in residuals.
+
+The condition number $s_1/s_5$ summarises the spread of local sensitivities,
+but it depends on parameter and residual scaling. Measuring $v_0$ in variance
+units or percentage-squared units changes Jacobian columns. Identification
+analysis should therefore use economically meaningful scaled parameters and
+state the scaling.
+
+\subsection{Profile objectives}
+
+The Jacobian is local. A profile objective examines a wider region. To profile
+$\rho$, fix it at a sequence of values and re-optimise the other four
+parameters:
+\begin{equation}
+ \mathcal L_{\rm prof}(\rho)
+ =\min_{v_0,\kappa,\theta,\sigma}\mathcal L(p).
+\end{equation}
+A sharp minimum indicates that alternative correlations cannot be compensated
+easily. A broad flat region indicates weak practical information. Profiles can
+be asymmetric and can reveal distant minima that a local covariance matrix
+misses.
+
+\subsection{Why textbook standard errors may mislead}
+
+Under independent Gaussian observation errors with correct variances and a
+locally correct model, a familiar covariance approximation is proportional to
+$(J^\top J)^{-1}$. Option quotes violate many parts of this idealisation:
+errors across strikes share spot, forward and surface-construction inputs;
+bid--ask widths are not necessarily Gaussian standard deviations; and model
+misspecification can dominate observation noise. Near-singularity also makes
+the inverse unstable.
+
+Accordingly, report sensitivity ranges, profile objectives, multi-start
+variation and quote perturbation experiments rather than presenting inverse-
+Hessian standard errors as unquestionable statistical confidence intervals.
+
+\begin{warningbox}
+Recovering the generating parameters from noiseless prices produced by the same
+pricing code is an inverse-crime test. It is useful for checking optimiser
+plumbing, but it does not demonstrate market performance, global uniqueness or
+independent correctness of the pricer.
+\end{warningbox}
+
+Evidence for non-uniqueness requires more than stating that it is well known.
+Useful demonstrations include profile objectives, confidence regions,
+Jacobian condition numbers, or materially different parameter vectors whose
+price errors all lie within bid--ask spreads.
+
+\begin{summarybox}
+Calibration is a constrained nonlinear least-squares problem. The Jacobian
+links parameter changes to residual changes, Gauss--Newton uses this local
+linear map, and Levenberg--Marquardt or trust-region methods stabilise the step.
+Multiple starts address local minima but do not prove global uniqueness. The
+singular values and right singular vectors of the Jacobian reveal parameter
+combinations that the chosen option set determines only weakly.
+\end{summarybox}
+
+\chapter{A defensible calibration and validation workflow}
+
+\section{A worked synthetic calibration design}
+
+Consider
+\[
+S_0=100,\quad r=0.01,\quad q=0,
+\quad p_{\mathrm{true}}=(0.04,1.5,0.04,0.5,-0.7).
+\]
+Take 15 strikes from 70 to 130 and maturities $0.5$, $1$ and $2$ years,
+giving 45 quotes.
+
+\subsection{Why this design is informative}
+
+The true initial and long-run variances are both 0.04, corresponding to 20\%
+volatility. The equality $v_0=\theta$ keeps expected variance constant and
+makes the Black--Scholes comparison easy, while realised variance remains
+random because $\sigma=0.5$. The mean-reversion half-life is
+$\log2/1.5\approx0.462$ years. The negative correlation $-0.7$ creates an
+equity-style downward skew.
+
+The Feller quantity is
+\begin{equation}
+ 2\kappa\theta-\sigma^2=2(1.5)(0.04)-0.5^2=-0.13,
+\end{equation}
+so the sufficient strict-positivity condition fails. This is intentional: the
+example forces the workflow to report boundary behaviour rather than silently
+assuming Feller compliance.
+
+The strike range contains in-, at- and out-of-the-money calls. The three
+maturities separate the immediate influence of $v_0$ from longer-horizon
+information about $\theta$ and $\kappa$. A single maturity would provide much
+weaker information about mean reversion.
+
+\subsection{Illustrative reference prices}
+
+The following subset is obtained from the centred-return characteristic
+function and the corrected Lewis formula, using Simpson integration on
+$[0,200]$ with 100,000 subintervals. The table is an illustration, not a
+replacement for independent cross-engine validation.
+
+\begin{center}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+$T$ & $K=80$ & $K=100$ & $K=120$\\
+\midrule
+0.5 & 21.159799 & 5.409167 & 0.171159\\
+1.0 & 22.548467 & 7.601755 & 0.818723\\
+2.0 & 24.869254 & 10.984166 & 2.912788\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+These prices pass the elementary bounds. For example, at $T=1$, $K=100$ the
+lower bound is
+$100-100e^{-0.01}\approx0.9950$ and the upper bound is 100, so the price
+$7.6018$ is admissible. Bounds are weak checks: a price can lie inside them and
+still be wrong because of a phase or integration error.
+
+The experiment should proceed as follows:
+\begin{enumerate}
+  \item Generate reference prices with the corrected Lewis formula or,
+        preferably, an independent Heston implementation.
+  \item Check each price against no-arbitrage bounds.
+  \item Convert prices to implied volatilities using a bracketed root finder.
+  \item Choose either IV residuals or vega-normalised price residuals and state
+        that choice explicitly.
+  \item Calibrate from multiple starts under documented parameter bounds.
+  \item Report price and IV errors by strike and maturity, not only one aggregate
+        RMSE.
+  \item Report parameter differences, active bounds, Feller value, Jacobian
+        singular values and variation across starts.
+  \item Repeat with small quote noise or bid--ask intervals to show how quickly
+        parameter recovery deteriorates while surface fit remains good.
+\end{enumerate}
+
+\subsection{Stage 1: validate the forward pricing engine}
+
+Before optimisation, verify the characteristic-function identities at several
+real and complex frequencies. Repeat the integral with increasing cutoffs and
+node counts. Compare the nine table entries against an independent Heston
+implementation using a different representation, such as the probability
+formula or COS method. The comparison should include non-zero rates and, in a
+separate test, non-zero dividends.
+
+Next verify strike monotonicity and convexity numerically. For ordered strikes
+$K_{j-1}<K_j<K_{j+1}$, call prices should decrease, and a non-uniform-grid
+butterfly approximation should be non-negative. Also check put--call parity.
+These tests connect numerical output to economic restrictions.
+
+\subsection{Stage 2: create and invert synthetic quotes}
+
+Generate all 45 prices once at a reference tolerance and store them. Do not
+regenerate the market vector at every optimiser iteration. Convert each stored
+price to implied volatility with a bracketed routine and substitute the result
+back into Black--Scholes. The repricing error verifies the inversion layer.
+
+Use one residual convention for fitting. For example,
+\begin{equation}
+ r_i(p)=\frac{C_i^{\rm Heston}(p)-C_i^{\rm ref}}
+ {\nu_i^{\rm ref}}.
+\end{equation}
+Freeze reference vegas computed from the synthetic implied volatilities. Do not
+divide the resulting residual by vega again.
+
+\subsection{Stage 3: choose bounds and starts}
+
+An illustrative, deliberately broad parameter box is
+\begin{align*}
+ 0.005&\le v_0\le0.25,&
+ 0.1&\le\kappa\le8,&
+ 0.005&\le\theta\le0.25,\\
+ 0.05&\le\sigma\le2,&
+ -0.99&\le\rho\le0.20.
+\end{align*}
+These bounds include the generating vector but should not be copied blindly to
+every asset class. Draw starts across the scaled box and include deliberately
+poor regimes: slow and fast mean reversion, low and high vol-of-vol, and mild
+and severe negative correlation.
+
+For each run, retain the full diagnostic record. If several runs end with
+nearly identical costs but different $\kappa$ and $\theta$, do not average the
+parameters. Examine whether their model surfaces are distinguishable at
+unquoted strikes and maturities.
+
+\subsection{Stage 4: perturb the data}
+
+Noiseless recovery is a software test. To study stability, perturb reference
+implied volatilities by small errors, for example one to five basis points, or
+construct bid--ask intervals. Recalibrate many perturbed surfaces with a fixed
+random seed. Summarise both parameter dispersion and surface dispersion.
+
+It is common to find that fitted implied volatilities remain close while
+$\kappa$, $\theta$ and $\sigma$ move noticeably. That is not an optimiser bug
+if the Jacobian has a weak direction; it means the quotes identify the surface
+more strongly than the individual parameters.
+
+The Black--Scholes limiting case is a particularly strong unit test. Set
+$v_0=\theta=0.04$, make vol-of-vol close to zero, and set $\rho=0$. Heston
+should approach Black--Scholes with volatility 20\%. At
+$S_0=K=100$, $r=1\%$, $q=0$ and $T=1$, the Black--Scholes call is approximately
+$8.4333$. A Heston implementation that misses the forward phase or half-discount
+factor will fail this test when $r\ne0$.
+
+The limiting calculation can be made quantitative. With
+$v_0=\theta=0.04$, $\kappa=1.5$, $\rho=0$ and $T=1$, the corrected Heston
+price at $K=100$ is approximately $8.4330086$ for $\sigma=10^{-2}$,
+$8.4333156$ for $\sigma=10^{-3}$ and $8.4333187$ for $\sigma=10^{-4}$.
+The Black--Scholes value is $8.4333187$. The error decreases toward zero with
+vol-of-vol, as the model limit requires.
+
+\section{Validation hierarchy}
+
+Validation should be layered because different checks answer different
+questions.
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.25\textwidth}>{\raggedright\arraybackslash}p{0.31\textwidth}>{\raggedright\arraybackslash}p{0.35\textwidth}@{}}
+\toprule
+Layer & Example & What it establishes \\
+\midrule
+Algebraic identities & $\phi(0)=1$, martingale moment, dimensions & Internal
+formula consistency. \\
+Limiting cases & Heston $\to$ Black--Scholes as vol-of-vol $\to0$ & Correct
+drift, discount and scaling in a known limit. \\
+Independent numerical reference & QuantLib, COS or probability-form Heston
+pricer & Cross-engine pricing agreement. \\
+Static arbitrage & Strike monotonicity, strike convexity, calendar checks &
+Basic economic admissibility of computed prices. \\
+Synthetic recovery & Recover known parameters from generated data & Optimiser
+and data-flow consistency. \\
+Market validation & Bid--ask fit, stability across dates, residual patterns &
+Practical usefulness and model limitations. \\
+\bottomrule
+\end{longtable}
+
+Tests that merely check positivity, finiteness or agreement between scalar and
+vectorised versions are necessary but weak. Two implementations can agree
+because they share the same mistake.
+
+\subsection{Layer 1: algebra and dimensions}
+
+These tests run without market data. Check $\phi(0)=1$, conjugate symmetry,
+the martingale moment, initial conditions for $C$ and $D$, and recovery of the
+Riccati ODE by differentiation. Check dimensions: an exponent must be
+dimensionless, a price must have currency units and a residual must have the
+units claimed by its objective.
+
+Algebraic identities are powerful because they can be evaluated across random
+parameter vectors. They are still internal tests. A consistently wrong
+derivation can satisfy some identities, so passing them is necessary rather
+than sufficient.
+
+\subsection{Layer 2: limiting and numerical tests}
+
+Use limits with independently known answers: maturity to zero, vol-of-vol to
+zero, correlation to zero where appropriate, and extreme strikes. Then hold the
+mathematical model fixed while changing the numerical method. Vary cutoff and
+nodes separately; compare trapezoidal, Gauss--Legendre and, if available,
+adaptive integration on the same interval.
+
+Numerical checks should test prices and sensitivities. A price can appear
+converged while its parameter derivative is noisy. Because the optimiser uses
+the derivatives, Jacobian convergence is part of pricer validation.
+
+\subsection{Layer 3: an independent implementation}
+
+Independence means more than putting the same formula in a second function.
+Prefer a different pricing representation, separately sourced code and
+different numerical machinery. Examples include comparing the Lewis transform
+with Heston's probability formula or a COS expansion. If both implementations
+call the same characteristic-function helper with the same phase error, their
+agreement is circular.
+
+Compare a grid of parameters, strikes, maturities, rates and dividends, not one
+headline price. Record absolute price error, implied-volatility error and the
+reference tolerance. Investigate systematic dependence on rate or strike;
+patterns often identify a missing factor faster than a single failure message.
+
+\subsection{Layer 4: optimiser and inverse-problem tests}
+
+Synthetic recovery checks data plumbing, bounds, residuals, Jacobians and
+solver configuration. Start from perturbed vectors and include noisy cases.
+Verify that analytic and finite-difference Jacobians agree before attributing a
+failed recovery to local minima.
+
+Do not require exact parameter recovery from noisy or rounded quotes. The
+relevant test is whether the fitted outputs match within the declared quote
+uncertainty and whether the observed parameter instability is consistent with
+the identification diagnostics.
+
+\subsection{Layer 5: market validation}
+
+Market validation asks questions no synthetic experiment can answer. Does the
+model fit executable bid--ask ranges? Are residual patterns stable or
+systematic? Do parameters jump from one day to the next without a corresponding
+surface change? Does yesterday's fit provide useful marks or risk measures
+today? Do hedges behave reasonably under realised moves?
+
+These questions require time-stamped real data and operational context. A
+single cross-sectional RMSE is not evidence of out-of-sample usefulness.
+
+\section{Common failure modes and how to diagnose them}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.29\textwidth}>{\raggedright\arraybackslash}p{0.31\textwidth}>{\raggedright\arraybackslash}p{0.31\textwidth}@{}}
+\toprule
+Symptom & Likely cause & Diagnostic \\
+\midrule
+Good fit to self-generated data but wrong rate sensitivity & CF/pricing
+convention mismatch & Black--Scholes limit at several non-zero rates. \\
+Jagged objective & Branch discontinuity, changing grid, failed IV inversion &
+Plot integrand and one-dimensional parameter slices. \\
+Solver stops on a penalty plateau & Constant residual for invalid prices & Use
+price-space residuals or a smooth distance-to-bound penalty. \\
+Different parameters, similar prices & Weak identification & Jacobian SVD and
+profile objective. \\
+Wing quotes dominate & Inappropriate weighting or tiny vega & Inspect residual
+contributions quote by quote. \\
+Excellent in-sample fit, unstable next day & Noise fitting or model
+misspecification & Time-series stability and out-of-sample quote fit. \\
+Quadrature methods show a fixed discrepancy & Different endpoints or truncation
+bounds & Force identical intervals and compare to an independent reference. \\
+\bottomrule
+\end{longtable}
+
+\subsection{Failure case 1: a convention error hidden by calibration}
+
+Suppose the same incorrect Fourier formula generates synthetic quotes and is
+used inside calibration. The generating parameters may be recovered to machine
+precision. This establishes that the optimiser inverts that program, not that
+the program prices Heston options. Changing the rate exposes the error because
+the centred-return characteristic function and full-log-price prefactors no
+longer cancel accidentally. The appropriate diagnosis is a Black--Scholes
+limit over several non-zero $(r,q)$ pairs.
+
+\subsection{Failure case 2: an omitted lower integration interval}
+
+Suppose one rule integrates $[10^{-6},100]$ and another integrates $[0,100]$.
+The first method may converge perfectly as its node count increases, but it
+converges to the wrong truncated integral. If the integrand is continuous, the
+missing contribution is approximately $10^{-6}f(0)$. A fixed difference
+between methods is then an endpoint difference, not evidence that one
+quadrature family is intrinsically inaccurate.
+
+\subsection{Failure case 3: a misleading ``exact'' Jacobian}
+
+For implied-volatility residuals, using market vega in place of model vega can
+look correct near a perfect synthetic optimum because the two vegas coincide
+there. Away from the solution the formula is not the chain-rule derivative of
+the residual being optimised. Test Jacobians at initial and random parameter
+vectors, where the difference becomes visible.
+
+\subsection{Failure case 4: penalty plateaus}
+
+An implied-volatility objective may encounter a model price outside inversion
+bounds. Returning the same large residual for every invalid price creates a
+flat plateau with zero or meaningless derivatives. The solver can stop without
+learning which direction improves validity. Remedies include calibrating in
+price space, maintaining valid pricer outputs throughout the admissible box, or
+using a smooth penalty proportional to distance from the no-arbitrage bound.
+
+\section{Implementation blueprint}
+
+A transparent implementation separates pure numerical components:
+
+\begin{verbatim}
+def centered_heston_cf(u, T, params):
+    """CF of log(S_T / F_0T), with documented branch convention."""
+
+def heston_call_price(spot, strike, T, rate, dividend, params,
+                      quadrature):
+    """Correct Lewis formula using forward log-moneyness."""
+
+def black_scholes_call(spot, strike, T, rate, dividend, vol):
+    """European call price."""
+
+def implied_volatility(price, spot, strike, T, rate, dividend):
+    """Bracketed inversion after no-arbitrage checks."""
+
+def residuals(params, quotes, objective="price_over_vega"):
+    """One explicitly documented calibration target."""
+
+def calibrate(starts, bounds, quotes):
+    """Bounded local solves plus complete multi-start diagnostics."""
+\end{verbatim}
+
+Each function should have a precise contract. The characteristic-function
+function must state the random variable it transforms, accepted complex input
+shape and branch convention. The pricer must state whether rates and dividends
+are continuously compounded and which quadrature interval is used. The implied-
+volatility routine must state its no-arbitrage tolerance and failure behaviour.
+Silent fallback values make calibration results impossible to interpret.
+
+\subsection{Separate configuration from calculation}
+
+Use explicit data structures for:
+\begin{itemize}
+  \item model parameters $(v_0,\kappa,\theta,\sigma,\rho)$;
+  \item market inputs $(S_0,K,T,r,q)$;
+  \item quadrature configuration $(\text{method},N,U)$;
+  \item objective configuration and quote weights;
+  \item solver bounds, scaling, tolerances and starts.
+\end{itemize}
+Passing a long unlabelled tuple invites parameter-order mistakes. Immutable
+configuration objects also help ensure that an optimiser does not accidentally
+change the integration grid between evaluations.
+
+\subsection{Error handling}
+
+Distinguish domain errors, numerical failures and economic invalidity. A
+negative maturity is a domain error and should be rejected. A non-finite
+complex logarithm is a numerical failure that should record the parameter
+vector and frequency. A finite price outside no-arbitrage bounds is an economic
+failure of the calculation. Returning zero for all three cases destroys the
+information needed to diagnose them.
+
+During calibration, exceptions may need conversion to a penalty so the solver
+can continue. The diagnostic log should still count failures by type and retain
+representative parameter vectors. A final solution reached after thousands of
+hidden pricing failures is not equivalent to a clean solve.
+
+The production code should group quotes by maturity so that the characteristic
+function is evaluated once per frequency grid and maturity, then broadcast over
+strikes. Input validation should reject non-positive spot, strike or maturity;
+invalid correlation; non-positive variance parameters; and unknown quadrature
+method names.
+
+\subsection{Testing pyramid}
+
+Unit tests should begin with small mathematical identities:
+\begin{itemize}
+  \item $\phi_Y(0)=1$ and $\phi_Y(-\mathrm{i})=1$;
+  \item the analytic expected variance and integrated variance;
+  \item Black--Scholes prices, bounds, vega and inversion round trips;
+  \item exact quadrature of constants and low-degree polynomials;
+  \item transformed parameter bounds and residual units.
+\end{itemize}
+Integration tests then compare Heston prices with Black--Scholes limits and an
+independent engine. Calibration tests verify synthetic recovery and multi-start
+reporting. Property-based tests can draw random admissible parameters and check
+finiteness, conjugate symmetry, bounds and strike monotonicity.
+
+Tests should be designed to fail under plausible mistakes. A rate convention
+test with $r=0$ cannot detect a missing rate phase. A dividend test with $q=0$
+cannot detect a missing dividend factor. A Jacobian test only at the generating
+parameters cannot detect substitution of market vega for model vega.
+
+\subsection{Performance without changing the answer}
+
+The main performance opportunities are structural:
+\begin{enumerate}
+  \item group quotes by maturity;
+  \item reuse quadrature nodes and weights;
+  \item evaluate the characteristic function once per maturity and node grid;
+  \item broadcast strike phase factors;
+  \item evaluate residuals and Jacobian columns with shared intermediates;
+  \item parallelise independent multi-start runs with deterministic seeds.
+\end{enumerate}
+Optimisation shortcuts must be validated. Caching by a rounded parameter vector
+can make the objective piecewise constant. Reducing nodes during calibration
+and increasing them only at the end can move the optimum unless the coarse
+error is controlled.
+
+Reproducibility requires recording the data source, valuation date, rates,
+dividends, quote filters, parameter bounds, objective, quadrature settings,
+solver tolerances, random seed, software versions and all starting points.
+
+The final calibration artefact should contain enough information to rerun the
+calculation, not merely a parameter table. Save filtered quotes, market inputs,
+code version, configuration, all start results, residuals, convergence messages
+and validation summaries. If random quote perturbations or starts are used,
+save the random seed and preferably the realised draws.
+
+\begin{checkpointbox}
+Reproducibility means a colleague can reconstruct the same fitted surface and
+diagnostics. It does not mean the parameters will be stable on a different
+valuation date or under a different, equally defensible objective.
+\end{checkpointbox}
+
+\section{What the Heston model can and cannot claim}
+
+Heston is attractive because it produces stochastic variance and an analytic
+characteristic function with only five main parameters. It can reproduce broad
+smile, skew and term-structure features more flexibly than constant-volatility
+Black--Scholes.
+
+Its strengths are concrete. The model is dynamically specified, so one fitted
+parameter set prices many strikes and maturities consistently. Correlated
+variance shocks generate skew, random integrated variance generates excess
+kurtosis and the affine transform makes repeated European pricing practical.
+The same framework supports simulation and, with additional derivations, many
+other payoffs.
+
+It is still a model. One variance factor may struggle with very steep
+short-dated skew, jumps around announcements, multiple smile shapes, rough
+volatility behaviour and changing correlation. A good Heston fit does not prove
+that the fitted parameters are structural economic constants. They are often
+best interpreted as a low-dimensional description of one observed option
+surface under a stated benchmark and numerical procedure.
+
+\subsection{Short-maturity behaviour}
+
+A continuous diffusion cannot create a finite jump in an infinitesimal time.
+Markets with announcement risk or crash concerns can exhibit very steep
+short-dated skew that a one-factor diffusion reproduces only with extreme
+parameters. Adding jumps can improve this feature, but introduces more
+parameters and new identification problems. Rough-volatility models target the
+empirically irregular behaviour of volatility at short scales but sacrifice
+some of Heston's simplicity.
+
+\subsection{One variance factor}
+
+One mean-reverting factor supplies one principal variance time scale. Real
+surfaces can contain fast short-term movements and slower long-term movements.
+Multi-factor stochastic volatility can represent both, but the additional
+parameters require richer data and stronger regularisation. Better in-sample
+fit is not automatically better out-of-sample behaviour.
+
+\subsection{Parameter stability and dynamics}
+
+Calibrating each day independently produces a time series of parameter vectors,
+but the original Heston model does not specify how those calibrated parameters
+should evolve. Large daily changes may reflect market movement, quote noise,
+weak identification or solver basin changes. Treating the calibrated series as
+observed economic state variables requires a separate statistical model.
+
+For risk management, price and Greek stability can matter more than parameter
+stability. Two parameter vectors that imply nearly the same vanilla surface may
+give different prices for path-dependent or forward-start claims. This is
+model-risk exposure along weakly identified directions and should be stress-
+tested.
+
+\subsection{Choosing a benchmark for the task}
+
+Heston may be suitable when a compact stochastic-volatility benchmark,
+European pricing speed and a coherent dynamic model are important. A local-
+volatility model can fit a sufficiently smooth vanilla surface almost exactly
+but implies different forward dynamics. A richer jump or multi-factor model
+may fit more shapes but is harder to identify. The choice should follow the
+decision being supported: marking liquid vanillas, interpolating a surface,
+pricing exotics, computing hedges or studying economic variance dynamics are
+not the same task.
+
+The most defensible conclusion from a noiseless synthetic experiment is:
+\begin{quote}
+The corrected pricing, inversion and optimisation components can reproduce a
+surface generated under the same model to the stated numerical tolerance.
+\end{quote}
+It is not evidence of market-data performance, unique parameter recovery or a
+production-ready risk system.
+
+A market study can support a stronger but still limited conclusion, for
+example: ``Under the stated quote filters, carry inputs, objective and bounds,
+the model placed 92\% of selected quotes inside their bid--ask intervals over
+the sample period, with the largest systematic errors in one-week downside
+options.'' Such a statement is testable and identifies where the model fails.
+Saying only that the calibration is ``accurate'' does neither.
+
+\section{Summary checklist}
+
+Before accepting a Heston calibration, verify:
+\begin{enumerate}
+  \item the characteristic-function random variable is explicitly defined;
+  \item the Fourier phase uses forward log-moneyness consistently;
+  \item rate and dividend discount factors match the CF convention;
+  \item the frequency grid includes zero and truncation is stress-tested;
+  \item the objective has clear units and does not double-divide by vega;
+  \item analytic Jacobians agree with finite differences away from the optimum;
+  \item multiple starts and termination reasons are reported;
+  \item parameter identification is assessed, not assumed;
+  \item synthetic tests are supplemented by limiting and independent references;
+  \item numerical fit is separated from economic interpretation.
+\end{enumerate}
+
+\begin{summarybox}
+A defensible workflow validates each layer separately: algebra, limiting
+cases, numerical integration, independent pricing, optimisation, parameter
+identification and finally market behaviour. Synthetic recovery is useful but
+circular when the same engine generates and fits the data. Heston is best
+treated as a disciplined low-dimensional description of a volatility surface,
+not as proof that five stable economic constants generated the market.
+\end{summarybox}
+
+\chapter{Exercises and reference material}
+
+\section{Exercises with guided answers}
+
+The exercises move from direct calculations to model criticism. Try each
+question before reading its answer. A complete solution should state the
+relevant convention and units, not only produce a number.
+
+\subsection*{Exercise 1: expected variance}
+Starting from \eqref{eq:heston-v}, derive \eqref{eq:mean-variance}.
+
+\textbf{Answer.} Take expectations. The It\^o integral has mean zero under
+integrability, so $m'(t)=\kappa(\theta-m(t))$ with $m(0)=v_0$. Solve the linear
+ODE to obtain $m(t)-\theta=(v_0-\theta)e^{-\kappa t}$.
+
+\subsection*{Exercise 2: log-price drift}
+Explain why the log-price drift is $r-q-v_t/2$ rather than $r-q$.
+
+\textbf{Answer.} Apply It\^o's formula to $\log S_t$. The quadratic-variation
+term is $\tfrac12(-1/S_t^2)(v_tS_t^2)\dd t=-v_t\dd t/2$.
+
+\subsection*{Exercise 3: Feller diagnostic}
+Evaluate the Feller quantity for $(\kappa,\theta,\sigma)=(2,0.03,0.3)$.
+
+\textbf{Answer.} $2\kappa\theta-\sigma^2=2(2)(0.03)-0.09=0.03>0$, so the
+sufficient strict-positivity condition holds.
+
+\subsection*{Exercise 4: objective choice}
+Why is $(\sigma_{\rm model}-\sigma_{\rm market})/\nu_{\rm market}$ not the
+standard vega-normalised residual?
+
+\textbf{Answer.} Vega converts a price change to a first-order volatility
+change. A volatility residual is already in volatility units. Dividing again
+by vega double-normalises, changes the units and strongly amplifies low-vega
+quotes. Use IV error directly or price error divided by vega.
+
+\subsection*{Exercise 5: Jacobian chain rule}
+Derive \eqref{eq:iv-jac}.
+
+\textbf{Answer.} Differentiate
+$C_{\rm BS}(\sigma_{\rm model}(p))=C_{\rm Heston}(p)$ with respect to $p_j$.
+The left side is
+$\nu_{\rm model}\,\partial\sigma_{\rm model}/\partial p_j$. Divide by
+$\nu_{\rm model}$.
+
+\subsection*{Exercise 6: overlap of numerical errors}
+Why does agreement with a very fine trapezoidal calculation on
+$[10^{-6},100]$ not establish accuracy for the integral on $[0,\infty)$?
+
+\textbf{Answer.} Both calculations omit $[0,10^{-6}]$ and truncate
+$(100,\infty)$. Refining the grid measures discretisation error on the same
+truncated interval, not either omitted contribution.
+
+\subsection*{Exercise 7: weak identification}
+What does a very small singular value of the calibration Jacobian mean?
+
+\textbf{Answer.} There is a parameter direction along which the residual vector
+changes very little. The surface contains weak local information about that
+combination, so parameter estimates may vary greatly with little loss of fit.
+
+\subsection*{Exercise 8: cash-and-carry forward}
+
+Let $S_0=75$, $r=4\%$, $q=1.5\%$ and $T=1.5$. Calculate the no-arbitrage
+forward and forward log-moneyness of a strike $K=80$.
+
+\textbf{Answer.} The net carry is $r-q=0.025$, so
+\[
+ F_{0,T}=75e^{0.025(1.5)}\approx77.866.
+\]
+Therefore $k=\log(80/77.866)\approx0.0270$. The strike is above the forward,
+so a call is out of the money on a forward basis.
+
+\subsection*{Exercise 9: correlated Brownian shocks}
+
+Show that if $\dd W^v=\rho\dd W^S+\sqrt{1-\rho^2}\dd W^\perp$, with
+$W^S$ and $W^\perp$ independent, then
+$\dd\langle W^S,W^v\rangle_t=\rho\dd t$ and
+$(\dd W^v)^2=\dd t$.
+
+\textbf{Answer.} Use the It\^o multiplication rules:
+\begin{align*}
+ \dd W^S\dd W^v
+ &=\rho(\dd W^S)^2+sqrt{1-\rho^2}\dd W^S\dd W^\perp
+ =\rho\dd t,\\
+ (\dd W^v)^2
+ &=\rho^2\dd t+(1-\rho^2)\dd t
+ +2\rho\sqrt{1-\rho^2}\dd W^S\dd W^\perp
+ =\dd t.
+\end{align*}
+The independent cross-product is zero at quadratic-variation order.
+
+\subsection*{Exercise 10: expected integrated variance}
+
+For $v_0=0.09$, $\theta=0.04$, $\kappa=2$ and $T=1$, calculate
+$\E[I_T]$ from \eqref{eq:expected-integrated-variance}.
+
+\textbf{Answer.}
+\[
+ \E[I_1]=0.04+(0.09-0.04)\frac{1-e^{-2}}{2}
+ \approx0.06162.
+\]
+The expected average variance is 0.06162, between the initial value 0.09 and
+long-run level 0.04. Its square root, about 24.82\%, is not exactly an option
+implied volatility because nonlinear distributional and risk-neutral effects
+also matter.
+
+\subsection*{Exercise 11: verify the Lewis payoff identity}
+
+Use \eqref{eq:half-cosine-kernel} to verify
+\eqref{eq:lewis-payoff-identity} separately for $x\ge0$ and $x<0$.
+
+\textbf{Answer.} If $x\ge0$, $|x|=x$ and the integral term multiplied by
+$e^{x/2}$ is $e^{x/2}e^{-x/2}=1$, leaving $e^x-1$. If $x<0$,
+$|x|=-x$ and the term is $e^{x/2}e^{x/2}=e^x$, leaving zero. These are exactly
+the two branches of $(e^x-1)^+$.
+
+\subsection*{Exercise 12: identify a convention mismatch}
+
+An implementation returns the centred-return characteristic function
+$\phi_Y$, but its phase is $e^{-\mathrm{i}u\log(K/S_0)}$ and its leading term
+is $S_0$. Explain the missing adjustments when $r$ or $q$ is non-zero.
+
+\textbf{Answer.} The correct moneyness is
+$\log(K/F_{0,T})$, not $\log(K/S_0)$, because $Y_T$ is centred on the forward.
+The leading term is the prepaid forward $S_0e^{-qT}$, not spot. The integral
+prefactor is $\sqrt{S_0K}e^{-(r+q)T/2}/\pi$. A formula using full log-price may
+look different, but its characteristic function must then contain the spot and
+drift phases explicitly.
+
+\subsection*{Exercise 13: Gauss--Newton step}
+
+Suppose at one iteration
+\[
+ J=\begin{pmatrix}1&0\\1&1\\0&1\end{pmatrix},
+ \qquad r=\begin{pmatrix}1\\0\\-1\end{pmatrix}.
+\]
+Calculate the Gauss--Newton step $\delta$.
+
+\textbf{Answer.} First,
+\[
+ J^\top J=\begin{pmatrix}2&1\\1&2\end{pmatrix},
+ \qquad J^\top r=\begin{pmatrix}1\\-1\end{pmatrix}.
+\]
+Solving $(J^\top J)\delta=-J^\top r$ gives
+$\delta=(-1,1)^\top$. The linearised new residual is
+$r+J\delta=(0,0,0)^\top$.
+
+\subsection*{Exercise 14: scaling and condition numbers}
+
+Why can the singular values of a raw Heston Jacobian change if variance is
+reported in decimals rather than percentage-squared units, even though the
+underlying economic model is the same?
+
+\textbf{Answer.} Changing units rescales parameter coordinates and therefore
+rescales Jacobian columns. Singular values and condition numbers depend on
+that scaling. Identification should be analysed in stated, economically
+meaningful scaled coordinates; raw numerical condition numbers are not
+unit-invariant evidence.
+
+\subsection*{Exercise 15: design a non-circular validation}
+
+Give a validation plan that can detect a shared pricing error in synthetic
+generation and calibration.
+
+\textbf{Answer.} Generate or check prices with an independently implemented
+representation, such as COS or the Heston probability formula, using separate
+code and quadrature. Test several strikes, maturities, non-zero rates and
+dividends. Include the Black--Scholes vol-of-vol limit, martingale moment,
+put--call parity and strike-arbitrage checks. Then perform synthetic recovery.
+The final step tests inversion plumbing; the earlier independent steps test the
+pricing engine.
+
+\section{Glossary}
+
+\begin{longtable}{@{}>{\raggedright\arraybackslash}p{0.25\textwidth}>{\raggedright\arraybackslash}p{0.66\textwidth}@{}}
+\toprule
+Term & Meaning \\
+\midrule
+Affine model & A model whose drift and covariance structure makes logarithms of
+conditional transforms affine functions of the current state. \\
+Analytic continuation & Extension of a complex function from its original
+domain while preserving complex differentiability. \\
+Arbitrage & A zero-cost strategy with no possible loss and some possibility of
+profit. \\
+Basis point & One hundredth of one percentage point; 100 basis points equal
+1\%. \\
+Bid--ask spread & Ask price minus bid price; a measure of trading cost and quote
+uncertainty. \\
+Brownian motion & Continuous Gaussian process with independent increments and
+increment variance equal to elapsed time. \\
+Branch cut & Curve across which a chosen single-valued version of a complex
+square root or logarithm is discontinuous. \\
+Calibration & Estimation of model parameters by matching model outputs to
+observed quotes. \\
+Call premium & Price paid by the call buyer to the call writer. \\
+Characteristic function & $\E[e^{\mathrm{i}uX}]$, the Fourier transform of a
+probability distribution. \\
+Conditional expectation & Expected value computed using a specified information
+set; written $\E[X\mid\mathcal F_t]$. \\
+Correlation & Standardised covariance, lying between $-1$ and $1$. \\
+CIR process & Cox--Ingersoll--Ross square-root diffusion used for Heston
+variance. \\
+Complex conjugate & For $z=a+\mathrm{i}b$, the number
+$\overline z=a-\mathrm{i}b$. \\
+Complete market & Market in which every relevant contingent payoff can be
+replicated; the equivalent martingale measure is then unique under standard
+conditions. \\
+Diffusion & Continuous-path stochastic process driven by Brownian motion. \\
+Discount factor & Multiplier converting a future cash value to present value;
+$e^{-rT}$ under a constant continuously compounded rate. \\
+European call & Right, exercisable at maturity, to buy the underlying at the
+strike. \\
+Excess / centred return & Return after subtracting a reference or deterministic
+component. \\
+Feller condition & Sufficient condition $2\kappa\theta>\sigma^2$ for strict
+positivity of the CIR variance process. \\
+Forward price & Delivery price fixed today for exchange at a future date;
+$F_{0,T}=S_0e^{(r-q)T}$ under constant rates and dividend yield. \\
+Futures contract & Standardised contract marked to market through margin,
+rather than settled only once at maturity like a forward. \\
+Fourier transform & Integral transform expressing a function in terms of
+frequency components; a characteristic function is the Fourier transform of a
+probability distribution under the convention used here. \\
+Generator & Differential operator describing the instantaneous conditional
+evolution of expectations for a Markov diffusion. \\
+Gauss--Newton method & Nonlinear least-squares method that linearises residuals
+and uses $J^\top J$ as a Hessian approximation. \\
+Gauss--Legendre quadrature & Weighted integration rule with optimally placed
+nodes for exact integration of high-degree polynomials. \\
+Ill-conditioned & Numerically sensitive: small input changes can produce large
+solution changes. \\
+Incomplete market & Market in which some relevant risks cannot be replicated
+using the available traded assets, so no-arbitrage need not select a unique
+risk-neutral measure. \\
+Implied volatility & Black--Scholes volatility that reproduces an observed
+option price. \\
+Inverse problem & Recovery of unknown inputs from observed outputs. \\
+It\^o's formula & Stochastic chain rule containing a quadratic-variation
+correction. \\
+Jacobian & Matrix of first derivatives of residuals with respect to parameters.
+\\
+Law of one price & Portfolios with identical future cash flows must have the
+same current value under the stated trading assumptions. \\
+Levenberg--Marquardt & Damped Gauss--Newton method for nonlinear least squares.
+\\
+Local minimum & Point lower than nearby points but not necessarily the lowest
+point globally. \\
+Log-moneyness & Logarithm of strike divided by spot or forward; the convention
+must be stated. \\
+Martingale & Integrable process whose conditional future expectation equals its
+current value. \\
+Mean reversion & Tendency of a process's conditional mean to return toward a
+long-run level. \\
+Model risk & Sensitivity of conclusions to model specification, data,
+assumptions or numerical choices. \\
+Objective / loss & Scalar function minimised during calibration. \\
+Parameter identification & Extent to which distinct parameters produce
+distinguishable model outputs for the available observations. \\
+Payoff & Contractual terminal cash flow before subtracting the initial premium
+and its funding cost. \\
+Prepaid forward & Present value of receiving the asset at maturity; equal to
+$S_0e^{-qT}$ under a continuous dividend yield. \\
+Profile objective & Minimum loss after fixing one parameter and re-optimising
+the remaining parameters. \\
+Put--call parity & Model-free relation
+$C_0-P_0=S_0e^{-qT}-Ke^{-rT}$ for European options under the stated carry
+assumptions. \\
+Quadratic variation & Limit of accumulated squared increments; equal to elapsed
+time for standard Brownian motion. \\
+Quadrature & Numerical approximation of a definite integral. \\
+Residual & Model value minus observed target, according to a stated sign
+convention. \\
+Riccati equation & First-order ODE that is quadratic in the unknown function.
+\\
+Risk-neutral measure & Pricing probability measure under which appropriately
+discounted tradable prices are martingales. \\
+Self-financing strategy & Trading strategy whose rebalancing is funded entirely
+from assets already held, without later external cash flows. \\
+Singular value & Non-negative scale factor in the SVD measuring how strongly a
+linear map responds in a particular orthogonal direction. \\
+Static arbitrage & Arbitrage detectable from prices observed at one time, such
+as violation of strike monotonicity or convexity. \\
+Stochastic volatility & Model in which variance evolves randomly over time.
+\\
+Strike & Contractual exercise price of an option. \\
+Trust region & Neighbourhood in which a local approximation is trusted during
+optimisation. \\
+Total implied variance & Implied volatility squared times maturity,
+$w(k,T)=\sigma_{\rm imp}(k,T)^2T$. \\
+Truncation error & Error from replacing an infinite integration interval by a
+finite interval. \\
+Vega & Derivative of option price with respect to volatility. \\
+Variance & Expected squared deviation from a mean; volatility squared in the
+diffusion setting. \\
+Volatility & Standard-deviation scale of returns, normally reported on an
+annualised basis. \\
+Volatility surface & Implied volatility indexed by strike and maturity. \\
+Vol-of-vol & Volatility parameter $\sigma$ of the variance process. \\
+\bottomrule
+\end{longtable}
+
+\section{References and further reading}
+
+\small
+\enlargethispage{4\baselineskip}
+
+These notes are self-contained for their derivations and workflow. The following
+primary references are included for attribution and deeper study.
+
+\begin{enumerate}
+\item Heston, S. L. (1993). A closed-form solution for options with stochastic
+volatility. \emph{Review of Financial Studies}, 6(2), 327--343.
+\item Lewis, A. L. (2001). A simple option formula for general jump-diffusion
+and other exponential L\'evy processes. SSRN working paper.
+\item Gatheral, J. (2006). \emph{The Volatility Surface: A Practitioner's
+Guide}. Wiley.
+\item Albrecher, H., Mayer, P., Schachermayer, W., and Teugels, J. (2007).
+The Little Heston Trap. \emph{Wilmott Magazine}.
+\item Newey, W. K., and McFadden, D. (1994). Large sample estimation and
+hypothesis testing. In \emph{Handbook of Econometrics}, Volume 4.
+\end{enumerate}
+
+\end{document}
