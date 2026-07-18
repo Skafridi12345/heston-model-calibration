@@ -16,10 +16,17 @@ def heston_cf(
     T: float,
     params: tuple[float, float, float, float, float],
 ) -> complex | NDArray:
-    """Characteristic function of log(S_T) under the Heston model.
+    """Characteristic function of the centred log-forward return.
 
-    Computes φ(u; T) = E[exp(iu · log S_T)] under the risk-neutral measure,
-    using the affine (Riccati) representation of Heston (1993).
+    Computes
+
+    ``φ_Y(u; T) = E[exp(iu · Y_T)]`` with
+
+    ``Y_T = log(S_T / F_0T) = log(S_T / S_0) - (r-q)T``.
+
+    Spot, rates and dividends are deliberately absent: their deterministic
+    phase belongs in the pricing formula.  The function uses the affine
+    (Riccati) representation of Heston (1993).
 
     Parameters
     ----------
@@ -59,6 +66,17 @@ def heston_cf(
     Albrecher, H., Mayer, P., Schachermayer, W., & Teugels, J. (2007).
     The little Heston trap. *Wilmott Magazine*, 83–92.
     """
+    scalar_input = np.ndim(u) == 0
+    u_arr = np.asarray(u, dtype=complex)
+
+    # The closed-form ratio g has removable 0/0 singularities at the two
+    # parameter-independent anchors phi(0)=1 and phi(-i)=E[exp(Y)]=1.  The
+    # latter becomes visible when kappa-rho*sigma is negative.  Evaluate a
+    # harmless surrogate frequency and restore the exact identities after the
+    # formula, rather than allowing branch algebra to return NaN.
+    anchor_mask = (u_arr == 0.0) | (u_arr == -1.0j)
+    u = np.where(anchor_mask, 1.0 + 0.0j, u_arr)
+
     v0, kappa, theta, sigma, rho = params
 
     # Affine coefficients of the Heston Riccati ODE
@@ -88,7 +106,9 @@ def heston_cf(
     log_term = np.log((1.0 - g * exp_dt) / (1.0 - g))
     A = (kappa * theta / sigma**2) * ((beta - d) * T - 2.0 * log_term)
 
-    return np.exp(A + B * v0)
+    phi = np.exp(A + B * v0)
+    phi = np.where(anchor_mask, 1.0 + 0.0j, phi)
+    return phi.item() if scalar_input else phi
 
 
 def heston_cf_and_grads(
@@ -126,6 +146,11 @@ def heston_cf_and_grads(
     Jacobians to :func:`~heston.calibration.calibrate_scipy` without finite
     differences.
     """
+    scalar_input = np.ndim(u) == 0
+    u_arr = np.asarray(u, dtype=complex)
+    anchor_mask = (u_arr == 0.0) | (u_arr == -1.0j)
+    u = np.where(anchor_mask, 1.0 + 0.0j, u_arr)
+
     v0, kappa, theta, sigma, rho = params
 
     # ------------------------------------------------------------------
@@ -210,4 +235,16 @@ def heston_cf_and_grads(
     # rho: ∂β/∂ρ = −σiu, ∂γ/∂ρ = 0
     dphi_drho = _grad(-sigma * 1j * u, 0.0)
 
-    return phi, dphi_dv0, dphi_dkappa, dphi_dtheta, dphi_dsigma, dphi_drho
+    phi = np.where(anchor_mask, 1.0 + 0.0j, phi)
+    grads = tuple(
+        np.where(anchor_mask, 0.0 + 0.0j, grad)
+        for grad in (
+            dphi_dv0,
+            dphi_dkappa,
+            dphi_dtheta,
+            dphi_dsigma,
+            dphi_drho,
+        )
+    )
+    outputs = (phi, *grads)
+    return tuple(value.item() for value in outputs) if scalar_input else outputs

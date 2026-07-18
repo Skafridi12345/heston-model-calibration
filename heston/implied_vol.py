@@ -1,8 +1,9 @@
-"""Black-Scholes pricing and implied volatility inversion.
+"""Black-Scholes pricing, vega and implied-volatility inversion.
 
-Assumes European call options with zero dividends throughout.
-Implied volatility is inverted using Brent's method (scipy.optimize.brentq),
-which is more reliable than bisection for near-boundary cases.
+The functions support a constant continuously compounded risk-free rate and
+continuous dividend yield.  Implied volatility is inverted with Brent's
+method (``scipy.optimize.brentq``), which retains a bracket while using faster
+interpolation steps when they are safe.
 """
 from __future__ import annotations
 
@@ -17,8 +18,9 @@ def black_scholes_call(
     T: float,
     r: float,
     sigma: float,
+    q: float = 0.0,
 ) -> float:
-    """Black-Scholes European call price (no dividends).
+    """Black-Scholes European call price with continuous dividend yield.
 
     Parameters
     ----------
@@ -32,6 +34,8 @@ def black_scholes_call(
         Continuously compounded risk-free rate.
     sigma : float
         Implied / realised volatility (annualised, > 0).
+    q : float
+        Continuously compounded dividend yield (default 0).
 
     Returns
     -------
@@ -39,9 +43,32 @@ def black_scholes_call(
         Call option price.
     """
     sqrtT = np.sqrt(T)
-    d1 = (np.log(S0 / K) + (r + 0.5 * sigma**2) * T) / (sigma * sqrtT)
+    d1 = (np.log(S0 / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * sqrtT)
     d2 = d1 - sigma * sqrtT
-    return float(S0 * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2))
+    return float(
+        S0 * np.exp(-q * T) * norm.cdf(d1)
+        - K * np.exp(-r * T) * norm.cdf(d2)
+    )
+
+
+def black_scholes_vega(
+    S0: float,
+    K: float,
+    T: float,
+    r: float,
+    sigma: float,
+    q: float = 0.0,
+) -> float:
+    """Black-Scholes call vega per unit of decimal volatility.
+
+    For example, a returned vega of 25 means that a volatility change of
+    ``0.01`` (one volatility point) changes price by approximately ``0.25``.
+    """
+    if S0 <= 0.0 or K <= 0.0 or T <= 0.0 or sigma <= 0.0:
+        return np.nan
+    sqrtT = np.sqrt(T)
+    d1 = (np.log(S0 / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * sqrtT)
+    return float(S0 * np.exp(-q * T) * norm.pdf(d1) * sqrtT)
 
 
 def implied_vol_call(
@@ -52,6 +79,7 @@ def implied_vol_call(
     price: float,
     tol: float = 1e-8,
     max_iter: int = 100,
+    q: float = 0.0,
 ) -> float:
     """Implied volatility of a European call via Brent's method.
 
@@ -74,6 +102,8 @@ def implied_vol_call(
         Absolute tolerance on the recovered volatility (default 1e-8).
     max_iter : int
         Maximum number of function evaluations passed to brentq (default 100).
+    q : float
+        Continuously compounded dividend yield (default 0).
 
     Returns
     -------
@@ -83,30 +113,34 @@ def implied_vol_call(
     Notes
     -----
     Returns ``np.nan`` when ``price`` violates no-arbitrage bounds, i.e.
-    ``price <= intrinsic_value`` or ``price >= S0``.  This prevents
+    ``price <= intrinsic_value`` or ``price >= S0*exp(-qT)``.  This prevents
     calibration from crashing on a single bad pricing evaluation.
 
     The search interval for σ is [1e-8, 5.0].  Volatilities outside this
     range are unlikely in practice; returning nan is preferable to silently
     extrapolating.
     """
-    intrinsic = max(S0 - K * np.exp(-r * T), 0.0)
+    if S0 <= 0.0 or K <= 0.0 or T <= 0.0 or not np.isfinite(price):
+        return np.nan
+
+    prepaid_spot = S0 * np.exp(-q * T)
+    intrinsic = max(prepaid_spot - K * np.exp(-r * T), 0.0)
 
     # No-arbitrage bounds check
-    if price <= intrinsic or price >= S0:
+    if price <= intrinsic or price >= prepaid_spot:
         return np.nan
 
     sigma_lo, sigma_hi = 1e-8, 5.0
 
     # Verify the search interval brackets a root
-    f_lo = black_scholes_call(S0, K, T, r, sigma_lo) - price
-    f_hi = black_scholes_call(S0, K, T, r, sigma_hi) - price
+    f_lo = black_scholes_call(S0, K, T, r, sigma_lo, q=q) - price
+    f_hi = black_scholes_call(S0, K, T, r, sigma_hi, q=q) - price
     if f_lo >= 0 or f_hi <= 0:
         return np.nan
 
     try:
         iv = brentq(
-            lambda sigma: black_scholes_call(S0, K, T, r, sigma) - price,
+            lambda sigma: black_scholes_call(S0, K, T, r, sigma, q=q) - price,
             sigma_lo,
             sigma_hi,
             xtol=tol,

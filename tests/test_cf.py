@@ -1,7 +1,8 @@
 """Tests for the Heston characteristic function."""
 import numpy as np
 import pytest
-from heston.cf import heston_cf
+
+from heston.cf import heston_cf, heston_cf_and_grads
 
 PARAMS = (0.04, 1.5, 0.04, 0.5, -0.7)
 
@@ -23,6 +24,36 @@ def test_cf_at_zero_is_one():
     """φ(0; T) = E[e^0] = 1 for any T."""
     phi = heston_cf(0.0, 1.0, PARAMS)
     assert abs(phi - 1.0) < 1e-10
+
+
+def test_cf_satisfies_forward_martingale_condition():
+    """For Y=log(S/F), E[exp(Y)] = phi(-i) = 1."""
+    phi = heston_cf(-1.0j, 1.0, PARAMS)
+    assert abs(phi - 1.0) < 1e-10
+
+
+def test_cf_martingale_anchor_is_stable_when_kappa_minus_rho_sigma_is_negative():
+    """The Little-Trap ratio has a removable singularity at u=-i."""
+    stressed = (0.04, 0.10, 0.04, 1.50, 0.90)
+    assert heston_cf(-1.0j, 1.0, stressed) == pytest.approx(1.0 + 0.0j)
+
+
+@pytest.mark.parametrize("u", [0.0, -1.0j])
+def test_cf_anchor_gradients_are_zero(u):
+    outputs = heston_cf_and_grads(u, 1.0, PARAMS)
+    assert outputs[0] == pytest.approx(1.0 + 0.0j)
+    np.testing.assert_allclose(outputs[1:], 0.0, atol=0.0)
+
+
+def test_cf_has_conjugate_symmetry_on_real_axis():
+    """A real-valued random variable has phi(-u)=conj(phi(u))."""
+    u = np.linspace(0.0, 25.0, 101)
+    np.testing.assert_allclose(
+        heston_cf(-u, 1.3, PARAMS),
+        np.conjugate(heston_cf(u, 1.3, PARAMS)),
+        rtol=1e-12,
+        atol=1e-12,
+    )
 
 
 def test_cf_complex_shift_all_finite():

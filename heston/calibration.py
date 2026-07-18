@@ -6,9 +6,8 @@ Optimisation backends
     ``scipy.optimize.least_squares`` (TRF algorithm).  **Recommended default.**
     Supports multiple Jacobian options:
     - ``jac='3-point'``  — scipy central finite differences (default)
-    - ``jac='analytic'`` — exact analytic Jacobian via chain rule through the CF;
-                           eliminates all FD evaluations and achieves machine-
-                           precision gradient accuracy
+    - ``jac='analytic'`` — analytic differentiation through the CF followed by
+                           the same numerical quadrature used for prices
 
 ``levenberg_marquardt``
     Hand-rolled Levenberg–Marquardt loop.  Retained for reference and
@@ -27,8 +26,8 @@ Multi-start
 Jacobians
 ---------
 ``jacobian_analytic``
-    Exact Jacobian computed by differentiating through the Riccati-ODE
-    intermediates analytically.  Computes ``∂C/∂θⱼ`` via the Lewis integral
+    Quadrature-consistent analytic Jacobian computed by differentiating through
+    the Riccati-ODE intermediates.  Computes ``∂C/∂θⱼ`` via the Lewis integral
     with the CF gradient supplied by :func:`~heston.cf.heston_cf_and_grads`.
     No finite-difference evaluations.  CF evaluated once per unique maturity
     across all strikes.
@@ -38,13 +37,16 @@ Jacobians
 
 Objective
 ---------
-Vega-weighted IV residuals::
+The default is a vega-normalised price residual::
 
-    rᵢ(θ) = (IV_model(Kᵢ, Tᵢ; θ) − IV_mktᵢ) / vegaᵢ
+    rᵢ(θ) = (C_model(Kᵢ, Tᵢ; θ) − C_mktᵢ) / vega_mktᵢ
 
 Chain rule for Jacobian::
 
-    ∂rᵢ/∂θⱼ = (1/vegaᵢ²) · ∂C_Heston(Kᵢ,Tᵢ;θ)/∂θⱼ
+    ∂rᵢ/∂θⱼ = (1/vega_mktᵢ) · ∂C_Heston(Kᵢ,Tᵢ;θ)/∂θⱼ
+
+Direct implied-volatility residuals are also supported.  Their exact Jacobian
+uses the current model vega, not market vega.
 """
 from __future__ import annotations
 
@@ -58,8 +60,12 @@ from numpy.typing import NDArray
 from scipy.optimize import least_squares
 
 from .cf import heston_cf_and_grads
-from .implied_vol import implied_vol_call
-from .pricing import _heston_call_price_cs, _make_integration_grid, _trapezoid, heston_call_price
+from .implied_vol import (
+    black_scholes_call,
+    black_scholes_vega,
+    implied_vol_call,
+)
+from .pricing import _make_integration_grid, _trapezoid, heston_call_price
 from .utils import enforce_bounds
 
 logger = logging.getLogger(__name__)
@@ -83,8 +89,11 @@ def objective(
     data: list[tuple[float, float, float, float]],
     S0: float,
     r: float,
+    q: float = 0.0,
+    objective_kind: str = "price_over_vega",
+    vega_floor: float = 1e-8,
 ) -> NDArray:
-    """Vega-weighted IV residual vector.
+    """Calibration residual vector with an explicit unit convention.
 
     Parameters
     ----------
@@ -96,21 +105,58 @@ def objective(
         Spot price.
     r : float
         Risk-free rate.
+    q : float
+        Continuous dividend yield (default 0).
+    objective_kind : {"price_over_vega", "iv"}
+        ``"price_over_vega"`` reconstructs the market price from its quoted
+        IV and divides price error once by fixed market vega. ``"iv"`` uses
+        the direct model-minus-market implied-volatility difference.
+    vega_floor : float
+        Positive floor used only to prevent division by a zero market vega.
 
     Returns
     -------
     np.ndarray, shape (m,)
-        ``(IV_model − IV_mkt) / vega`` for each data point.
-        Failed IV inversions (NaN) or zero/negative vega → penalty of 1.0.
+        Residuals in decimal-volatility units under either convention.
     """
+    if objective_kind not in {"price_over_vega", "iv"}:
+        raise ValueError("objective_kind must be 'price_over_vega' or 'iv'")
+    if vega_floor <= 0.0:
+        raise ValueError("vega_floor must be positive")
+
     res = []
     for K, T, iv_mkt, vega in data:
-        price    = heston_call_price(S0, K, T, r, params)
-        iv_model = implied_vol_call(S0, K, T, r, price)
-        if np.isnan(iv_model) or vega <= 0.0:
-            res.append(1.0)
+        price = heston_call_price(S0, K, T, r, params, q=q)
+        market_vega = max(abs(float(vega)), vega_floor)
+
+        if objective_kind == "price_over_vega":
+            market_price = black_scholes_call(S0, K, T, r, iv_mkt, q=q)
+            res.append((price - market_price) / market_vega)
         else:
-            res.append((iv_model - iv_mkt) / vega)
+            iv_model = implied_vol_call(S0, K, T, r, price, q=q)
+            if np.isfinite(iv_model):
+                res.append(iv_model - iv_mkt)
+                continue
+
+            # Continue the IV residual linearly beyond the inversion bracket.
+            # At each endpoint the value matches (sigma_endpoint - iv_mkt);
+            # outside it, a price-distance term preserves a direction back
+            # toward the bracket.  This avoids a flat constant penalty.
+            sigma_lo, sigma_hi = 1e-8, 5.0
+            price_lo = black_scholes_call(
+                S0, K, T, r, sigma_lo, q=q
+            )
+            price_hi = black_scholes_call(
+                S0, K, T, r, sigma_hi, q=q
+            )
+            if price <= price_lo:
+                res.append(
+                    sigma_lo - iv_mkt + (price - price_lo) / market_vega
+                )
+            else:
+                res.append(
+                    sigma_hi - iv_mkt + (price - price_hi) / market_vega
+                )
     return np.array(res, dtype=float)
 
 
@@ -125,54 +171,15 @@ def jacobian_cs(
     r: float,
     h: float = 1e-200,
 ) -> NDArray:
-    """Complex-step Jacobian of the calibration residuals.
+    """Reject the invalid complex-step shortcut for the Lewis integral.
 
-    .. warning::
-        **This function is broken for the Lewis formula.**  The standard
-        complex-step identity ``∂f/∂θ ≈ Im[f(θ+ih)]/h`` requires ``f`` to be
-        real-valued when evaluated at real ``θ``.  The Lewis integral
-        ``I(θ) = ∫ φ(u-½i;T)/(u²+¼)·exp(−iuk) du`` is complex-valued, so
-        ``Im[I(θ+ih)]`` is O(1) rather than O(h), causing overflow
-        (~10²⁰⁰) when divided by ``h = 1e-200``.  Use
-        :func:`jacobian_analytic` instead.
-
-    Parameters
-    ----------
-    params : np.ndarray, shape (5,)
-        Current parameter vector.
-    data : list of (K, T, iv_mkt, vega)
-        Market data.
-    S0 : float
-        Spot price.
-    r : float
-        Risk-free rate.
-    h : float
-        Complex perturbation magnitude (default 1e-200).
-
-    Returns
-    -------
-    np.ndarray, shape (m, 5)
-        Jacobian matrix (incorrect values — retained for reference only).
+    The function remains importable so older callers receive a precise error
+    instead of silently obtaining derivatives of the wrong quantity.
     """
-    n = len(params)
-    m = len(data)
-    J = np.zeros((m, n), dtype=float)
-
-    for j in range(n):
-        # Perturb params[j] with complex step
-        p_cs = [complex(p) for p in params]
-        p_cs[j] = complex(float(params[j]), h)
-
-        for i, (K, T, _iv_mkt, vega) in enumerate(data):
-            if vega <= 0.0:
-                continue
-            # C_cs is complex-valued; Im(C_cs)/h = ∂C/∂θⱼ
-            price_cs = _heston_call_price_cs(S0, K, T, r, tuple(p_cs))
-            dC_dtheta = np.imag(complex(price_cs)) / h
-            # ∂rᵢ/∂θⱼ = (1/vegaᵢ²) · ∂Cᵢ/∂θⱼ
-            J[i, j] = dC_dtheta / (vega * vega)
-
-    return J
+    raise NotImplementedError(
+        "jacobian_cs is invalid for the complex Lewis integral; "
+        "use jacobian_analytic or central finite differences"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -186,10 +193,13 @@ def jacobian_analytic(
     r: float,
     N: int = 2000,
     umax: float = 100.0,
+    q: float = 0.0,
+    objective_kind: str = "price_over_vega",
+    vega_floor: float = 1e-8,
 ) -> NDArray:
-    """Exact Jacobian of calibration residuals via analytic CF differentiation.
+    """Quadrature-consistent Jacobian via analytic CF differentiation.
 
-    Computes ``∂rᵢ/∂θⱼ = (1/vegaᵢ²) · ∂Cᵢ/∂θⱼ`` where the price gradient::
+    First computes the Heston price gradient::
 
         ∂C/∂θⱼ = −c · ∫ Re[(∂φ/∂θⱼ)/(u²+¼) · exp(−iuk)] du
 
@@ -212,6 +222,12 @@ def jacobian_analytic(
         Trapezoidal integration nodes (default 2000).
     umax : float
         Upper integration bound (default 100.0).
+    q : float
+        Continuous dividend yield (default 0).
+    objective_kind : {"price_over_vega", "iv"}
+        Must match the residual convention passed to :func:`objective`.
+    vega_floor : float
+        Positive denominator floor.
 
     Returns
     -------
@@ -219,6 +235,11 @@ def jacobian_analytic(
         Jacobian matrix with column order matching ``params``:
         (v0, kappa, theta, sigma, rho).
     """
+    if objective_kind not in {"price_over_vega", "iv"}:
+        raise ValueError("objective_kind must be 'price_over_vega' or 'iv'")
+    if vega_floor <= 0.0:
+        raise ValueError("vega_floor must be positive")
+
     u     = _make_integration_grid(N, umax)   # shape (N,)
     denom = u**2 + 0.25                        # shape (N,)
 
@@ -231,23 +252,46 @@ def jacobian_analytic(
         T_to_indices.setdefault(T_val, []).append(i)
 
     for T_val, indices in T_to_indices.items():
-        phi, dphi_dv0, dphi_dk, dphi_dt, dphi_ds, dphi_dr = heston_cf_and_grads(
+        _phi, dphi_dv0, dphi_dk, dphi_dt, dphi_ds, dphi_dr = heston_cf_and_grads(
             u - 0.5j, T_val, params
         )
         # Pre-divide each gradient by the denominator (u² + ¼)
         kernels = [g / denom for g in (dphi_dv0, dphi_dk, dphi_dt, dphi_ds, dphi_dr)]
 
         for i in indices:
-            K, _, _, vega = data[i]
-            if vega <= 0.0:
-                continue
-            c       = np.sqrt(S0 * K) * np.exp(-r * T_val) / np.pi
-            log_mk  = np.log(K / S0)
+            K, _, _, market_vega_raw = data[i]
+            market_vega = max(abs(float(market_vega_raw)), vega_floor)
+            forward = S0 * np.exp((r - q) * T_val)
+            c = (
+                np.sqrt(S0 * K)
+                * np.exp(-0.5 * (r + q) * T_val)
+                / np.pi
+            )
+            log_mk  = np.log(K / forward)
             exp_iuk = np.exp(-1j * u * log_mk)   # shape (N,)
 
+            price_grads = np.empty(5, dtype=float)
             for j, kernel in enumerate(kernels):
-                integrand  = np.real(kernel * exp_iuk)
-                J[i, j]    = -c * _trapezoid(integrand, u) / vega**2
+                integrand = np.real(kernel * exp_iuk)
+                price_grads[j] = -c * _trapezoid(integrand, u)
+
+            if objective_kind == "price_over_vega":
+                denominator = market_vega
+            else:
+                price = heston_call_price(
+                    S0, K, T_val, r, params, N=N, umax=umax, q=q
+                )
+                iv_model = implied_vol_call(S0, K, T_val, r, price, q=q)
+                model_vega = black_scholes_vega(
+                    S0, K, T_val, r, iv_model, q=q
+                )
+                denominator = (
+                    max(abs(float(model_vega)), vega_floor)
+                    if np.isfinite(model_vega)
+                    else market_vega
+                )
+
+            J[i, :] = price_grads / denominator
 
     return J
 
@@ -268,6 +312,9 @@ def calibrate_scipy(
     ftol: float = 1e-8,
     xtol: float = 1e-8,
     jac: str = "3-point",
+    q: float = 0.0,
+    objective_kind: str = "price_over_vega",
+    x_scale: str | NDArray = "jac",
 ) -> dict[str, Any]:
     """Calibrate Heston parameters using ``scipy.optimize.least_squares``.
 
@@ -294,9 +341,17 @@ def calibrate_scipy(
 
         - ``'3-point'`` (default) — scipy central finite differences
         - ``'2-point'``           — scipy forward finite differences
-        - ``'analytic'``          — exact analytic Jacobian via chain rule through
-                                   the CF (:func:`jacobian_analytic`); machine-
-                                   precision gradient, no FD evaluations
+        - ``'analytic'``          — analytic differentiation through the CF
+                                   (:func:`jacobian_analytic`), followed by the
+                                   same numerical quadrature used for prices
+    q : float
+        Continuous dividend yield (default 0).
+    objective_kind : {"price_over_vega", "iv"}
+        Residual convention supplied consistently to the objective and
+        analytic Jacobian.
+    x_scale : str or array_like
+        Parameter scaling passed to SciPy. ``"jac"`` updates scales from
+        Jacobian column norms.
 
     Returns
     -------
@@ -309,6 +364,8 @@ def calibrate_scipy(
         ``message``   : solver status
         ``runtime``   : wall-clock time in seconds
         ``jac_method``: Jacobian strategy used
+        ``optimality``: final first-order optimality measure
+        ``active_mask``: indicators of active lower/upper bounds
     """
     p0 = np.array(params0, dtype=float)
     lo = bounds[:, 0]
@@ -316,15 +373,23 @@ def calibrate_scipy(
 
     # Build Jacobian argument for least_squares
     if jac == "analytic":
-        jac_arg = lambda p: jacobian_analytic(p, data, S0, r)
+        def jac_arg(p):
+            return jacobian_analytic(
+                p, data, S0, r, q=q, objective_kind=objective_kind
+            )
     elif jac == "cs":
-        jac_arg = lambda p: jacobian_cs(p, data, S0, r)
+        raise ValueError(
+            "jac='cs' is invalid for this Lewis representation; "
+            "use 'analytic', '3-point', or '2-point'"
+        )
     else:
         jac_arg = jac
 
     t0     = time.perf_counter()
     result = least_squares(
-        lambda p: objective(p, data, S0, r),
+        lambda p: objective(
+            p, data, S0, r, q=q, objective_kind=objective_kind
+        ),
         x0=p0,
         bounds=(lo, hi),
         method=method,
@@ -333,6 +398,7 @@ def calibrate_scipy(
         gtol=gtol,
         ftol=ftol,
         xtol=xtol,
+        x_scale=x_scale,
     )
     elapsed = time.perf_counter() - t0
 
@@ -346,10 +412,15 @@ def calibrate_scipy(
         "cost":       float(result.cost),
         "residuals":  result.fun,
         "nfev":       result.nfev,
+        "njev":       result.njev,
         "success":    result.success,
+        "status":     result.status,
         "message":    result.message,
         "runtime":    elapsed,
         "jac_method": jac,
+        "objective_kind": objective_kind,
+        "optimality": float(result.optimality),
+        "active_mask": result.active_mask,
     }
 
 
@@ -407,7 +478,16 @@ def multistart_calibrate(
             else:
                 t0     = time.perf_counter()
                 params = levenberg_marquardt(p0, data, S0, r, bounds, **backend_kwargs)
-                resid  = objective(params, data, S0, r)
+                resid  = objective(
+                    params,
+                    data,
+                    S0,
+                    r,
+                    q=backend_kwargs.get("q", 0.0),
+                    objective_kind=backend_kwargs.get(
+                        "objective_kind", "price_over_vega"
+                    ),
+                )
                 res    = {
                     "params":     params,
                     "cost":       float(0.5 * np.sum(resid**2)),
@@ -551,19 +631,46 @@ def jacobian(
     data: list[tuple[float, float, float, float]],
     S0: float,
     r: float,
-    h: float = 1e-4,
+    h: float = 1e-5,
+    q: float = 0.0,
+    objective_kind: str = "price_over_vega",
+    vega_floor: float = 1e-8,
 ) -> NDArray:
-    """Central-difference Jacobian of ``objective`` w.r.t. ``params``."""
+    """Scale-aware central-difference Jacobian of ``objective``.
+
+    ``h`` is a relative base step. Parameter ``j`` is perturbed by
+    ``h * max(1, abs(params[j]))`` so that the calculation is not tied to one
+    absolute unit across parameters with different natural scales.
+    """
+    if h <= 0.0:
+        raise ValueError("h must be positive")
     n = len(params)
     m = len(data)
     J = np.zeros((m, n))
     for j in range(n):
         e = np.zeros(n)
-        e[j] = 1.0
+        step = h * max(1.0, abs(float(params[j])))
+        e[j] = step
         J[:, j] = (
-            objective(params + h * e, data, S0, r)
-            - objective(params - h * e, data, S0, r)
-        ) / (2.0 * h)
+            objective(
+                params + e,
+                data,
+                S0,
+                r,
+                q=q,
+                objective_kind=objective_kind,
+                vega_floor=vega_floor,
+            )
+            - objective(
+                params - e,
+                data,
+                S0,
+                r,
+                q=q,
+                objective_kind=objective_kind,
+                vega_floor=vega_floor,
+            )
+        ) / (2.0 * step)
     return J
 
 
@@ -580,6 +687,9 @@ def levenberg_marquardt(
     max_iter: int = 50,
     lambda0: float = 1e-3,
     tol: float = 1e-6,
+    q: float = 0.0,
+    objective_kind: str = "price_over_vega",
+    vega_floor: float = 1e-8,
 ) -> NDArray:
     """Custom Levenberg–Marquardt calibration (hand-rolled).
 
@@ -599,6 +709,10 @@ def levenberg_marquardt(
         Initial damping (default 1e-3).
     tol : float
         Step-norm convergence tolerance (default 1e-6).
+    q : float
+        Continuous dividend yield (default 0).
+    objective_kind : {"price_over_vega", "iv"}
+        Residual convention used consistently for residuals and Jacobians.
 
     Returns
     -------
@@ -609,8 +723,24 @@ def levenberg_marquardt(
     lam    = lambda0
 
     for iteration in range(max_iter):
-        res  = objective(params, data, S0, r)
-        J    = jacobian(params, data, S0, r)
+        res = objective(
+            params,
+            data,
+            S0,
+            r,
+            q=q,
+            objective_kind=objective_kind,
+            vega_floor=vega_floor,
+        )
+        J = jacobian(
+            params,
+            data,
+            S0,
+            r,
+            q=q,
+            objective_kind=objective_kind,
+            vega_floor=vega_floor,
+        )
         A    = J.T @ J + lam * np.eye(len(params))
         g    = J.T @ res
         step = np.linalg.solve(A, g)
@@ -622,7 +752,17 @@ def levenberg_marquardt(
                          iteration, np.linalg.norm(step))
             break
 
-        new_cost = np.sum(objective(new_params, data, S0, r)**2)
+        new_cost = np.sum(
+            objective(
+                new_params,
+                data,
+                S0,
+                r,
+                q=q,
+                objective_kind=objective_kind,
+                vega_floor=vega_floor,
+            ) ** 2
+        )
         if np.sum(res**2) > new_cost:
             params = new_params
             lam   *= 0.5

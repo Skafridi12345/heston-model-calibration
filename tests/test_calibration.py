@@ -6,14 +6,18 @@ import pytest
 from scipy.stats import norm
 
 from heston.calibration import (
-    DEFAULT_BOUNDS,
     calibrate_scipy,
     jacobian_analytic,
+    jacobian_cs,
     levenberg_marquardt,
     multistart_calibrate,
     objective,
 )
-from heston.implied_vol import implied_vol_call
+from heston.implied_vol import (
+    black_scholes_call,
+    black_scholes_vega,
+    implied_vol_call,
+)
 from heston.pricing import heston_call_price
 
 TRUE_PARAMS = (0.04, 1.5, 0.04, 0.5, -0.7)
@@ -57,6 +61,31 @@ def test_objective_near_zero_at_ground_truth():
     data = _make_data()
     res  = objective(np.array(TRUE_PARAMS), data, S0, r)
     assert np.max(np.abs(res)) < 1e-4
+
+
+def test_price_over_vega_objective_uses_exactly_one_vega_conversion():
+    K, T, iv_mkt, vega = _make_data(strikes=[100.0])[0]
+    params = np.array([0.05, 1.25, 0.045, 0.60, -0.55])
+    model_price = heston_call_price(S0, K, T, r, params)
+    market_price = black_scholes_call(S0, K, T, r, iv_mkt)
+    expected = (model_price - market_price) / vega
+    actual = objective(params, [(K, T, iv_mkt, vega)], S0, r)
+    assert actual[0] == pytest.approx(expected, rel=1e-12)
+
+
+def test_direct_iv_objective_is_model_iv_minus_market_iv():
+    K, T, iv_mkt, vega = _make_data(strikes=[105.0])[0]
+    params = np.array([0.05, 1.25, 0.045, 0.60, -0.55])
+    model_price = heston_call_price(S0, K, T, r, params)
+    expected = implied_vol_call(S0, K, T, r, model_price) - iv_mkt
+    actual = objective(
+        params,
+        [(K, T, iv_mkt, vega)],
+        S0,
+        r,
+        objective_kind="iv",
+    )
+    assert actual[0] == pytest.approx(expected, rel=1e-12)
 
 
 def test_objective_handles_nan_iv_gracefully():
@@ -187,6 +216,69 @@ def test_jacobian_analytic_matches_fd():
     assert np.max(rel_err) < 0.005, (
         f"Max relative error between analytic and FD Jacobians = {np.max(rel_err):.2e}"
     )
+
+
+@pytest.mark.parametrize("objective_kind", ["price_over_vega", "iv"])
+def test_jacobian_analytic_matches_fd_away_from_optimum(objective_kind):
+    """The chain rule must also hold where model vega differs from market vega."""
+    q = 0.005
+    data = []
+    for T in (0.5, 1.0):
+        for K in (90.0, 100.0, 110.0):
+            market_price = heston_call_price(S0, K, T, r, TRUE_PARAMS, q=q)
+            market_iv = implied_vol_call(S0, K, T, r, market_price, q=q)
+            market_vega = black_scholes_vega(
+                S0, K, T, r, market_iv, q=q
+            )
+            data.append((K, T, market_iv, market_vega))
+
+    params = np.array([0.05, 1.25, 0.045, 0.60, -0.55])
+    J_an = jacobian_analytic(
+        params, data, S0, r, q=q, objective_kind=objective_kind
+    )
+
+    h = 1e-5
+    J_fd = np.empty_like(J_an)
+    for j in range(5):
+        e = np.zeros(5)
+        e[j] = h
+        J_fd[:, j] = (
+            objective(
+                params + e,
+                data,
+                S0,
+                r,
+                q=q,
+                objective_kind=objective_kind,
+            )
+            - objective(
+                params - e,
+                data,
+                S0,
+                r,
+                q=q,
+                objective_kind=objective_kind,
+            )
+        ) / (2.0 * h)
+
+    np.testing.assert_allclose(J_an, J_fd, rtol=5e-5, atol=5e-7)
+
+
+def test_complex_step_jacobian_is_explicitly_rejected():
+    with pytest.raises(NotImplementedError, match="invalid"):
+        jacobian_cs(np.array(TRUE_PARAMS), _make_data(), S0, r)
+
+
+def test_scipy_complex_step_option_is_explicitly_rejected():
+    with pytest.raises(ValueError, match="invalid"):
+        calibrate_scipy(
+            np.array(TRUE_PARAMS),
+            _make_data(),
+            S0,
+            r,
+            BOUNDS,
+            jac="cs",
+        )
 
 
 def test_calibrate_scipy_analytic_jac_converges():

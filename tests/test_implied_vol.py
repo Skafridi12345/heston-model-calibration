@@ -1,7 +1,12 @@
 """Tests for Black-Scholes pricing and implied volatility inversion."""
 import numpy as np
 import pytest
-from heston.implied_vol import black_scholes_call, implied_vol_call
+
+from heston.implied_vol import (
+    black_scholes_call,
+    black_scholes_vega,
+    implied_vol_call,
+)
 
 S0, K, T, r = 100.0, 100.0, 1.0, 0.01
 
@@ -43,6 +48,26 @@ def test_iv_roundtrip_itm():
     assert abs(iv - sigma_true) < 1e-6
 
 
+def test_iv_roundtrip_with_dividend_yield():
+    sigma_true = 0.27
+    q = 0.025
+    price = black_scholes_call(100.0, 105.0, 1.4, 0.04, sigma_true, q=q)
+    iv = implied_vol_call(100.0, 105.0, 1.4, 0.04, price, q=q)
+    assert abs(iv - sigma_true) < 1e-7
+
+
+def test_vega_matches_price_finite_difference():
+    sigma = 0.23
+    q = 0.015
+    h = 1e-5
+    analytic = black_scholes_vega(S0, K, T, r, sigma, q=q)
+    finite_difference = (
+        black_scholes_call(S0, K, T, r, sigma + h, q=q)
+        - black_scholes_call(S0, K, T, r, sigma - h, q=q)
+    ) / (2.0 * h)
+    assert analytic == pytest.approx(finite_difference, rel=1e-8)
+
+
 def test_iv_returns_nan_below_intrinsic():
     """Price strictly below intrinsic → nan."""
     intrinsic = max(S0 - K * np.exp(-r * T), 0.0)
@@ -59,6 +84,12 @@ def test_iv_returns_nan_above_spot():
     """Price above spot price → nan (put-call parity violation)."""
     iv = implied_vol_call(S0, K, T, r, S0 + 1.0)
     assert np.isnan(iv)
+
+
+def test_iv_uses_prepaid_spot_as_upper_bound_with_dividends():
+    q = 0.03
+    prepaid_spot = S0 * np.exp(-q * T)
+    assert np.isnan(implied_vol_call(S0, K, T, r, prepaid_spot, q=q))
 
 
 def test_bs_put_call_parity():
