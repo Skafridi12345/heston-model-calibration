@@ -1,0 +1,628 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{ragged2e}
+\usepackage{enumitem}
+\usepackage{listings}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{setspace}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!45!black,
+    urlcolor=blue!55!black,
+    citecolor=blue!45!black
+}
+
+\definecolor{codebg}{RGB}{247,248,250}
+\definecolor{headingblue}{RGB}{8,38,70}
+
+\titleformat{\section}
+  {\Large\bfseries\color{headingblue}}
+  {\thesection}{0.8em}{}
+\titleformat{\subsection}
+  {\large\bfseries\color{headingblue}}
+  {\thesubsection}{0.8em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{Heston Model Calibration}
+\rhead{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\setlength{\parskip}{0.6em}
+\setlength{\parindent}{0pt}
+\renewcommand{\arraystretch}{1.18}
+\setlength{\tabcolsep}{4pt}
+
+\newcolumntype{P}[1]{>{\RaggedRight\arraybackslash}p{#1}}
+\newcolumntype{Q}[1]{>{\RaggedLeft\arraybackslash}p{#1}}
+
+\lstdefinestyle{clean}{
+    backgroundcolor=\color{codebg},
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    breakatwhitespace=false,
+    columns=fullflexible,
+    keepspaces=true,
+    frame=single,
+    rulecolor=\color{black!12},
+    xleftmargin=0.5em,
+    xrightmargin=0.5em
+}
+\lstset{style=clean}
+
+\newcommand{\safeimage}[1]{%
+  \begin{center}
+  \IfFileExists{#1}{%
+    \includegraphics[width=0.92\linewidth]{#1}%
+  }{%
+    \fbox{\parbox{0.86\linewidth}{\centering\vspace{0.5em}\textbf{Figure placeholder}\\\texttt{\detokenize{#1}}\\\small Add this repository image before compiling.\vspace{0.5em}}}%
+  }%
+  \end{center}%
+}
+
+% Calibration workflow flowchart styles
+\tikzset{
+  hestonnode/.style={
+    rectangle,
+    rounded corners=3pt,
+    draw=blue!45!black,
+    fill=blue!6,
+    very thick,
+    align=center,
+    text width=0.37\linewidth,
+    minimum height=1.05cm,
+    font=\small
+  },
+  hestonarrow/.style={
+    -{Latex[length=3mm]},
+    very thick,
+    draw=blue!55!black
+  }
+}
+
+\newcommand{\hestonworkflowflowchart}{%
+\begin{center}
+\resizebox{0.95\linewidth}{!}{%
+\begin{tikzpicture}[node distance=1.05cm and 1.55cm]
+\node[hestonnode] (a) {Synthetic market data\\$K \times T$ grid, known params};
+\node[hestonnode, right=of a] (b) {Heston pricing engine\\Lewis 2001 Fourier};
+\node[hestonnode, right=of b] (c) {IV inversion\\\texttt{scipy.brentq}};
+\node[hestonnode, below=of c] (d) {Vega-weighted\\calibration objective};
+\node[hestonnode, left=of d] (e) {Multi-start optimiser\\\texttt{scipy least\_squares} / LM};
+\node[hestonnode, left=of e] (f) {Surface diagnostics\\RMSE, MAE, max error};
+\node[hestonnode, below=of f] (g) {Residual heatmap\\smile plots, tables};
+
+\draw[hestonarrow] (a) -- (b);
+\draw[hestonarrow] (b) -- (c);
+\draw[hestonarrow] (c) -- (d);
+\draw[hestonarrow] (d) -- (e);
+\draw[hestonarrow] (e) -- (f);
+\draw[hestonarrow] (f) -- (g);
+\end{tikzpicture}%
+}
+\end{center}%
+}
+
+\title{\textbf{Heston Model Calibration Using Numerical Optimisation}\\\large Reproducible Calibration Framework for the Heston Stochastic Volatility Model}
+\author{Dr. Muhammad Shoaib}
+\date{\today}
+
+\begin{document}
+\sloppy
+\maketitle
+\thispagestyle{empty}
+
+\begin{quote}
+\textbf{Reproducible calibration framework for the Heston stochastic volatility model} --- Fourier pricing, constrained least-squares optimisation, multi-start robustness, and surface diagnostics.
+\end{quote}
+
+%\noindent\textbf{Badges:} Python 3.9+ \quad License: MIT \quad Tests: 38 passed \quad scipy \texttt{least\_squares}
+
+\textit{Accompanying technical note:} \textbf{Heston Model Calibration Using Numerical Optimisation} --- Dr. Muhammad Shoaib.
+
+\tableofcontents
+\newpage
+
+\section{Executive Summary}
+
+This repository implements a \textbf{complete, numerically careful calibration pipeline for the Heston (1993) stochastic volatility model}. Starting from synthetic option data with known ground-truth parameters, it:
+
+\begin{itemize}
+    \item prices European calls using the \textbf{Lewis (2001) Fourier inversion} formula;
+    \item inverts prices to implied volatility via \textbf{Brent's method};
+    \item calibrates the five Heston parameters to the implied-volatility surface using \texttt{scipy.optimize.least\_squares} with Trust Region Reflective optimisation;
+    \item validates the fit with \textbf{residual heatmaps, surface comparisons, and smile plots};
+    \item demonstrates the well-known \textbf{parameter non-uniqueness} of the Heston model: surface fit matters more than exact parameter recovery.
+\end{itemize}
+
+All experiments are reproducible from a clean environment with a single command. The framework is intentionally kept \textbf{transparent and inspectable} rather than wrapped in unnecessary abstractions.
+
+\section{Why This Project Matters}
+
+The Heston model is the industry workhorse for single-underlying equity volatility. Calibrating it is a \textbf{daily operational task} in derivatives desks, model validation groups, and risk systems worldwide. Despite the closed-form characteristic function, practical calibration involves several non-trivial numerical challenges that this project addresses directly.
+
+\begin{longtable}{@{}P{0.34\linewidth}P{0.58\linewidth}@{}}
+\toprule
+\textbf{Challenge} & \textbf{How it is handled here} \\
+\midrule
+\endhead
+Complex branch cuts in the characteristic function & Gatheral / ``Little Trap'' convention: $\operatorname{Re}(d)>0$ enforced. \\
+Non-convex, multi-modal objective & Multi-start with reproducible random seeds. \\
+IV inversion near arbitrage bounds & \texttt{scipy.optimize.brentq} with explicit bracket validation. \\
+Singular / near-singular Jacobian & TRF algorithm with analytic bounds; custom LM as reference. \\
+Parameter non-uniqueness & Surface-level diagnostics prioritised over parameter recovery. \\
+Numerical fragility in calibration loop & NaN-safe objective; large penalty for failed IV inversions. \\
+\bottomrule
+\end{longtable}
+
+\section{Mathematical Model Overview}
+
+The Heston model specifies joint dynamics for the asset price $S_t$ and instantaneous variance $v_t$:
+\[
+dS_t = rS_t\,dt + \sqrt{v_t}S_t\,dW_t^S,
+\]
+\[
+dv_t = \kappa(\theta - v_t)\,dt + \sigma\sqrt{v_t}\,dW_t^v,
+\]
+\[
+d\langle W^S, W^v \rangle_t = \rho\,dt.
+\]
+
+\textbf{Five parameters} fully characterise the model:
+
+\begin{longtable}{@{}P{0.12\linewidth}P{0.25\linewidth}P{0.18\linewidth}P{0.36\linewidth}@{}}
+\toprule
+\textbf{Symbol} & \textbf{Name} & \textbf{Typical range} & \textbf{Economic interpretation} \\
+\midrule
+\endhead
+$v_0$ & Initial variance & $(0,0.5)$ & Current instantaneous variance. \\
+$\kappa$ & Mean-reversion speed & $(0.1,10)$ & Rate of pull towards $\theta$. \\
+$\theta$ & Long-run variance & $(0,0.5)$ & Steady-state variance level. \\
+$\sigma$ & Vol of vol & $(0.05,2)$ & Curvature of the smile. \\
+$\rho$ & Correlation & $(-1,1)$ & Skew of the smile. \\
+\bottomrule
+\end{longtable}
+
+\textbf{Pricing} uses the \textbf{Lewis (2001) Fourier inversion}:
+\[
+C(S_0,K,T,r)
+=
+S_0 -
+\frac{\sqrt{S_0K}e^{-rT}}{\pi}
+\int_0^\infty
+\operatorname{Re}
+\left[
+\frac{
+e^{-iu\log(K/S_0)}
+\varphi\!\left(u-\frac{1}{2}i;T\right)
+}{
+u^2+\frac{1}{4}
+}
+\right]\,du.
+\]
+
+Here $\varphi(u;T)$ is the Heston characteristic function of $\log S_T$.
+
+\textbf{Calibration} minimises the vega-weighted implied volatility objective:
+\[
+\min_{\theta}
+\sum_{i=1}^{m}
+\left(
+\frac{\hat{\sigma}_i(\theta)-\sigma_i^{\mathrm{mkt}}}{\nu_i}
+\right)^2,
+\]
+where $\hat{\sigma}_i(\theta)$ is the model-implied IV, $\sigma_i^{\mathrm{mkt}}$ is the observed IV, and $\nu_i$ is the Black--Scholes vega.
+
+\section{Calibration Workflow}
+
+\hestonworkflowflowchart
+
+\textbf{Step-by-step:}
+
+\begin{enumerate}
+    \item \textbf{Synthetic surface generation} --- price a $K \times T$ grid using true Heston parameters; invert to IVs; compute Black--Scholes vegas.
+    \item \textbf{Characteristic function} --- evaluate $\varphi(u-\tfrac{1}{2}i;T)$ on a 2000-point grid using the Riccati ODE solution with Gatheral branch enforcement.
+    \item \textbf{Fourier pricing} --- integrate the Lewis formula via the trapezoidal rule, vectorised over all strikes for a given maturity.
+    \item \textbf{IV inversion} --- recover $\hat{\sigma}$ via Brent's method; return \texttt{np.nan} on no-arbitrage violations.
+    \item \textbf{Calibration objective} --- compute vega-weighted residual vector; substitute penalty $=1.0$ for NaN points.
+    \item \textbf{Optimisation} --- \texttt{scipy.optimize.least\_squares} with Trust Region Reflective algorithm and analytic parameter bounds.
+    \item \textbf{Multi-start} --- repeat from multiple random starting points with reproducible seed; select the best result by cost.
+    \item \textbf{Diagnostics} --- residual heatmap, surface comparison, per-maturity smile plots, and parameter comparison table.
+\end{enumerate}
+
+\section{Repository Structure}
+
+\begin{lstlisting}
+heston-model-calibration/
+|
+|-- heston/                        # Core library
+|   |-- __init__.py                # Public API exports
+|   |-- cf.py                      # Heston characteristic function
+|   |-- pricing.py                 # Fourier pricing, scalar + vectorised
+|   |-- implied_vol.py             # Black-Scholes pricing + Brent IV inversion
+|   |-- calibration.py             # scipy calibration, multistart, LM
+|   `-- utils.py                   # enforce_bounds, feller_condition
+|
+|-- examples/
+|   |-- run_calibration.py
+|   |-- synthetic_smile_experiment.py
+|   |-- benchmark_pricing.py
+|   |-- report_tables.py
+|   `-- utils_metrics.py
+|
+|-- tests/
+|-- tables/
+|-- fig_1_heston_smile_T1Y.png
+|-- fig_2_market_vs_model_iv_surface.png
+|-- fig_3_residual_heatmap.png
+|-- fig_4_smile_all_maturities.png
+|-- fig_5_parameter_sensitivity.png
+|-- fig_6_integration_convergence.png
+|-- fig_7_multistart_costs.png
+|-- pyproject.toml
+|-- requirements.txt
+|-- CHANGELOG.md
+|-- CITATION.cff
+|-- LICENSE
+`-- README.md
+\end{lstlisting}
+
+\section{Quick Start}
+
+\begin{lstlisting}[language=bash]
+# Clone
+git clone https://github.com/drmshoaib/heston-model-calibration
+cd heston-model-calibration
+
+# Install dependencies
+pip install numpy scipy matplotlib seaborn
+
+# Run the minimal reproducible example
+python examples/run_calibration.py
+
+# Run the full multi-start surface experiment
+python examples/synthetic_smile_experiment.py
+
+# Run the pricing benchmark
+python examples/benchmark_pricing.py
+
+# Run the test suite
+pip install pytest
+python -m pytest tests/ -v
+\end{lstlisting}
+
+\begin{quote}
+\textbf{No installation required} --- the package is importable directly from the project root. To install in editable mode: \texttt{pip install -e ".[dev]"}
+\end{quote}
+
+\section{Reproducible Experiments}
+
+All experiments use \textbf{synthetic data generated from known ground-truth parameters}. This provides controlled conditions to study numerical behaviour independently of market microstructure noise.
+
+\textbf{Ground-truth parameters used throughout:}
+
+\begin{longtable}{@{}P{0.36\linewidth}P{0.2\linewidth}Q{0.22\linewidth}@{}}
+\toprule
+\textbf{Parameter} & \textbf{Symbol} & \textbf{True value} \\
+\midrule
+\endhead
+Initial variance & $v_0$ & 0.04 \\
+Mean-reversion speed & $\kappa$ & 1.5 \\
+Long-run variance & $\theta$ & 0.04 \\
+Vol of vol & $\sigma$ & 0.5 \\
+Correlation & $\rho$ & -0.7 \\
+\bottomrule
+\end{longtable}
+
+\textbf{Surface grid:} $K \in [70,130]$ with 15 strikes and $T \in \{0.5,1.0,2.0\}$ with 3 maturities, giving 45 option quotes.
+
+\section{Key Results}
+
+\subsection{Parameter Recovery}
+
+The table below compares the true synthetic parameters with the best calibrated result using multi-start scipy optimisation with seed 42.
+
+\begin{longtable}{@{}P{0.25\linewidth}Q{0.2\linewidth}Q{0.22\linewidth}Q{0.22\linewidth}@{}}
+\toprule
+\textbf{Parameter} & \textbf{True} & \textbf{Calibrated} & \textbf{Absolute diff} \\
+\midrule
+\endhead
+$v_0$ & 0.0400 & 0.0399 & $1.0\times 10^{-4}$ \\
+$\kappa$ & 1.5000 & 1.4989 & $1.1\times 10^{-3}$ \\
+$\theta$ & 0.0400 & 0.0401 & $1.0\times 10^{-4}$ \\
+$\sigma$ & 0.5000 & 0.5001 & $1.0\times 10^{-4}$ \\
+$\rho$ & -0.7000 & -0.7000 & $<10^{-4}$ \\
+\bottomrule
+\end{longtable}
+
+\begin{quote}
+\textbf{Important:} parameter recovery this close to ground truth is only expected in a noiseless synthetic setting. In practice, the Heston model is weakly identified: multiple parameter vectors fit the same IV surface within bid--ask spread. The diagnostics below are the correct measure of calibration quality.
+\end{quote}
+
+\subsection{Implied Volatility Fit Metrics}
+
+Aggregate errors across the full $15 \times 3$ synthetic surface after calibration:
+
+\begin{longtable}{@{}P{0.5\linewidth}Q{0.3\linewidth}@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} \\
+\midrule
+\endhead
+IV RMSE ($\hat{\sigma}$ error) & $9.3\times 10^{-8}$ \\
+IV MAE & $< 1\times 10^{-7}$ \\
+Max absolute IV error & $< 1\times 10^{-6}$ \\
+\bottomrule
+\end{longtable}
+
+Errors are at the level of numerical integration noise and are indistinguishable from zero for practical purposes.
+
+\textbf{Per-maturity breakdown:}
+
+\begin{longtable}{@{}P{0.22\linewidth}Q{0.24\linewidth}Q{0.24\linewidth}Q{0.24\linewidth}@{}}
+\toprule
+\textbf{Maturity} & \textbf{IV RMSE (bps)} & \textbf{IV MAE (bps)} & \textbf{Max error (bps)} \\
+\midrule
+\endhead
+$T=0.5$Y & $3.9\times 10^{-7}$ & $3.0\times 10^{-7}$ & $7.5\times 10^{-7}$ \\
+$T=1.0$Y & $1.5\times 10^{-6}$ & $1.2\times 10^{-6}$ & $2.6\times 10^{-6}$ \\
+$T=2.0$Y & $3.4\times 10^{-6}$ & $3.0\times 10^{-6}$ & $5.0\times 10^{-6}$ \\
+\bottomrule
+\end{longtable}
+
+\subsection{Calibration Diagnostics}
+
+\begin{longtable}{@{}P{0.38\linewidth}P{0.52\linewidth}@{}}
+\toprule
+\textbf{Quantity} & \textbf{Value} \\
+\midrule
+\endhead
+Optimisation algorithm & scipy TRF (Trust Region Reflective) \\
+Function evaluations to convergence & 7 \\
+Final cost ($0.5\cdot \sum$ residuals$^2$) & $3.6\times 10^{-17}$ \\
+Feller condition ($2\kappa\theta-\sigma^2$) & $-0.04$ (mildly violated; surface fit unaffected) \\
+\bottomrule
+\end{longtable}
+
+\subsection{Multi-Start Robustness}
+
+All five random starts converge successfully on the $15 \times 3$ synthetic surface. The spread across starts in final cost is less than three orders of magnitude, and even the weakest start achieves sub-basis-point IV accuracy.
+
+\begin{longtable}{@{}P{0.18\linewidth}Q{0.22\linewidth}Q{0.14\linewidth}P{0.18\linewidth}Q{0.22\linewidth}@{}}
+\toprule
+\textbf{Start} & \textbf{Final cost} & \textbf{Fevals} & \textbf{Converged} & \textbf{IV RMSE (bps)} \\
+\midrule
+\endhead
+Start 1 & $7.2\times 10^{-20}$ & 12 & Yes & $1.3\times 10^{-5}$ \\
+Start 2 & $8.8\times 10^{-18}$ & 13 & Yes & $1.4\times 10^{-4}$ \\
+Start 3 & $7.3\times 10^{-20}$ & 12 & Yes & $1.2\times 10^{-5}$ \\
+Start 4 & $7.9\times 10^{-18}$ & 11 & Yes & $1.3\times 10^{-4}$ \\
+Start 5 & $\mathbf{7.4\times 10^{-22}}$ & 18 & Yes & $\mathbf{2.1\times 10^{-6}}$ \\
+\bottomrule
+\end{longtable}
+
+\section{Diagnostic Plots}
+
+\subsection{1 --- Implied Volatility Smile at T = 1Y}
+
+The calibrated model reproduces the synthetic IV smile at $T=1$ year to numerical precision across the full strike range.
+
+\safeimage{fig_1_heston_smile_T1Y.png}
+
+\subsection{2 --- Full Surface Comparison}
+
+Side-by-side comparison of the synthetic IV surface and the surface implied by the calibrated parameters. Surface-level agreement is excellent across all strikes and maturities despite the known parameter non-uniqueness of the Heston model.
+
+\safeimage{fig_2_market_vs_model_iv_surface.png}
+
+\subsection{3 --- Residual Heatmap}
+
+Residual IVs $\hat{\sigma}_{\mathrm{model}}-\sigma_{\mathrm{synthetic}}$ are small and show \textbf{no systematic bias} across the strike--maturity grid. Absence of pattern in the residual heatmap is the primary quality criterion for a well-calibrated surface.
+
+\safeimage{fig_3_residual_heatmap.png}
+
+\subsection{4 --- All-Maturity Smile Fit}
+
+The calibrated model reproduces the synthetic IV smile simultaneously at all three maturities: $T=0.5$Y, $T=1.0$Y, and $T=2.0$Y. Each panel overlays the synthetic market quotes with the calibrated model curve. The residuals are at numerical-noise scale.
+
+\safeimage{fig_4_smile_all_maturities.png}
+
+\subsection{5 --- Parameter Sensitivity Analysis}
+
+This figure isolates the role of each Heston parameter by perturbing each one by $\pm 20\%$ from its true value while holding the others fixed at $T=1$Y.
+
+\begin{longtable}{@{}P{0.26\linewidth}P{0.34\linewidth}P{0.32\linewidth}@{}}
+\toprule
+\textbf{Parameter} & \textbf{Direction of effect} & \textbf{Shape signature} \\
+\midrule
+\endhead
+$v_0$ & Raises or lowers the entire smile uniformly & Parallel vertical shift \\
+$\kappa$ & Mainly changes the term structure; minimal single-maturity effect & Modest parallel shift \\
+$\theta$ & Similar to $v_0$ but more pronounced for longer maturities & Modest parallel shift \\
+$\sigma$ & Controls the convexity of the smile; higher $\sigma$ widens the wings & Symmetric curvature change \\
+$\rho$ & Tilts the smile left or right; primary driver of equity skew & Asymmetric skew rotation \\
+\bottomrule
+\end{longtable}
+
+The practical takeaway is that $\rho$ and $\sigma$ are the most identifiable parameters from the cross-sectional shape of a single-maturity smile. Disentangling $\kappa$ from $\theta$ and $v_0$ requires multi-maturity data.
+
+\safeimage{fig_5_parameter_sensitivity.png}
+
+\subsection{6 --- Integration Method Convergence}
+
+Absolute price error of the ATM European call $(K=S_0=100, T=1Y)$ is measured against a high-accuracy trapezoidal-rule reference with $N=100{,}000$.
+
+\begin{itemize}
+    \item \textbf{Trapezoidal rule} converges smoothly as $N$ increases. The default $N=2000$ gives error around $2\times 10^{-7}$, well below sub-basis-point IV accuracy.
+    \item \textbf{Gauss--Legendre quadrature} converges rapidly initially but plateaus near $1.3\times 10^{-4}$ due to the oscillatory phase in the Lewis integrand.
+\end{itemize}
+
+\begin{longtable}{@{}Q{0.2\linewidth}Q{0.24\linewidth}Q{0.2\linewidth}Q{0.24\linewidth}@{}}
+\toprule
+\textbf{N (trapz)} & \textbf{Price error} & \textbf{N (GL)} & \textbf{Price error} \\
+\midrule
+\endhead
+500 & $3.4\times 10^{-5}$ & -- & -- \\
+1,000 & $8.5\times 10^{-7}$ & -- & -- \\
+\textbf{2,000} & $\mathbf{2.1\times 10^{-7}}$ & 64 & $1.6\times 10^{-4}$ \\
+5,000 & $3.4\times 10^{-8}$ & 128 & $1.3\times 10^{-4}$ \\
+10,000 & $8.3\times 10^{-9}$ & 256 & $1.3\times 10^{-4}$ \\
+\bottomrule
+\end{longtable}
+
+\safeimage{fig_6_integration_convergence.png}
+
+\subsection{7 --- Multi-start Cost Landscape}
+
+The orange bars show objective cost at each random starting point before optimisation; the blue bars show the converged cost after the TRF solver. All five starts converge despite wide initial-cost variation.
+
+\safeimage{fig_7_multistart_costs.png}
+
+\section{Performance Notes}
+
+\subsection{Vectorised Pricing Speedup}
+
+The pricing function accepts a scalar or 1-D array of strikes. When called with an array, the Heston characteristic function is evaluated \textbf{once per maturity}, and the Lewis integrand is computed across all strikes simultaneously via NumPy broadcasting.
+
+\begin{longtable}{@{}P{0.42\linewidth}Q{0.22\linewidth}P{0.26\linewidth}@{}}
+\toprule
+\textbf{Method} & \textbf{Mean time} & \textbf{Notes} \\
+\midrule
+\endhead
+Scalar loop (200 per-strike calls) & $\sim$630 ms & Original approach \\
+Vectorised (200 strikes, single call) & $\sim$77 ms & \textbf{8.2$\times$ faster} \\
+\bottomrule
+\end{longtable}
+
+\subsection{Calibration Runtime}
+
+\begin{longtable}{@{}P{0.5\linewidth}Q{0.2\linewidth}Q{0.2\linewidth}@{}}
+\toprule
+\textbf{Setup} & \textbf{Runtime} & \textbf{Fevals} \\
+\midrule
+\endhead
+Single start, scipy TRF, 9 quotes & $\sim$1.5 s & 7 \\
+5-start, scipy TRF, 45 quotes & $\sim$30--60 s & $\sim$35--60 total \\
+\bottomrule
+\end{longtable}
+
+Runtime is dominated by IV inversion rather than the Fourier integration itself.
+
+\subsection{Analytic Jacobian}
+
+\texttt{calibrate\_scipy(..., jac='analytic')} uses \texttt{heston\_cf\_and\_grads()} to supply an exact Jacobian. The analytic gradient matches central finite differences to $<1\times 10^{-6}$ relative error per parameter.
+
+\begin{longtable}{@{}P{0.18\linewidth}Q{0.34\linewidth}Q{0.34\linewidth}@{}}
+\toprule
+\textbf{Parameter} & \textbf{Max $|\partial C/\partial p|$} & \textbf{Max relative error vs FD} \\
+\midrule
+\endhead
+$v_0$ & $3.2\times 10^{-2}$ & $9.4\times 10^{-7}$ \\
+$\kappa$ & $3.7\times 10^{-4}$ & $9.4\times 10^{-7}$ \\
+$\theta$ & $3.6\times 10^{-2}$ & $9.3\times 10^{-7}$ \\
+$\sigma$ & $2.4\times 10^{-3}$ & $9.4\times 10^{-7}$ \\
+$\rho$ & $3.2\times 10^{-3}$ & $9.4\times 10^{-7}$ \\
+\bottomrule
+\end{longtable}
+
+\section{Limitations and Future Extensions}
+
+\subsection{Current Limitations}
+
+\begin{itemize}
+    \item \textbf{Synthetic data only} --- no market data ingestion or bid--ask modelling.
+    \item \textbf{Gauss--Legendre quadrature plateau} --- implemented but hits a noise floor at approximately $1.3\times 10^{-4}$.
+    \item \textbf{Analytic Jacobian is exact but not yet the default} --- \texttt{jac='analytic'} is available and verified, but \texttt{jac='3-point'} remains the default.
+    \item \textbf{No dividend / term-structure support} --- assumes flat $r$ and zero dividends.
+    \item \textbf{Single underlying} --- no basket, spread, or correlation extension.
+\end{itemize}
+
+\subsection{Suggested Next Steps}
+
+\begin{longtable}{@{}P{0.42\linewidth}P{0.48\linewidth}@{}}
+\toprule
+\textbf{Extension} & \textbf{Benefit} \\
+\midrule
+\endhead
+Bid--ask weighted calibration & Accounts for market uncertainty across the surface. \\
+Market data ingestion & Real SPX / VIX option chains. \\
+\texttt{scipy.optimize.differential\_evolution} & Global search; avoids multi-start heuristic. \\
+Gauss--Laguerre quadrature & Spectral accuracy for the Fourier integral. \\
+Analytic / automatic differentiation & Exact Jacobian; faster convergence. \\
+Rough volatility / Bates / SABR comparison & Model selection and risk diagnostics. \\
+Parallelised multi-start & Wallclock speedup proportional to core count. \\
+Stochastic correlation extension & Improved skew dynamics. \\
+Delta / gamma hedging diagnostics & Downstream use-case validation. \\
+\bottomrule
+\end{longtable}
+
+\section{Professional Relevance}
+
+This project demonstrates \textbf{hands-on experience with production-style quantitative modelling} across a full end-to-end workflow.
+
+\begin{longtable}{@{}P{0.35\linewidth}P{0.55\linewidth}@{}}
+\toprule
+\textbf{Skill} & \textbf{Evidence} \\
+\midrule
+\endhead
+Stochastic volatility modelling & Heston characteristic function with correct branch convention; Feller diagnostic. \\
+Fourier / transform methods & Lewis (2001) integration; vectorised trapezoidal rule. \\
+Nonlinear calibration & \texttt{scipy.optimize.least\_squares} TRF with bounds; custom LM reference. \\
+Numerical stability & NaN-safe objective; Brent IV inversion; branch-cut documentation. \\
+Multi-start robustness & Reproducible seeds; best-cost selection. \\
+Analytic differentiation & Full chain-rule Jacobian verified to $1\times 10^{-6}$ relative error. \\
+Software engineering & Type hints; NumPy docstrings; pytest suite; \texttt{pyproject.toml}. \\
+Model risk awareness & Non-uniqueness documented; surface diagnostics prioritised. \\
+Technical communication & Residual heatmaps; parameter tables; LaTeX output; PDF note. \\
+\bottomrule
+\end{longtable}
+
+This work is representative of tasks encountered in \textbf{quantitative research, derivatives pricing, model validation, and front-office quant engineering} roles: model implementation, calibration design, diagnostic review, and code quality standards.
+
+\section{GitHub Topics}
+
+Suggested repository topics for discoverability:
+
+\begin{quote}
+\texttt{heston-model} \quad \texttt{stochastic-volatility} \quad \texttt{option-pricing} \quad \texttt{quantitative-finance} \quad \texttt{model-calibration} \quad \texttt{numerical-optimization} \quad \texttt{fourier-pricing} \quad \texttt{derivatives-pricing} \quad \texttt{python}
+\end{quote}
+
+\section{Citation}
+
+If you use this code or framework in academic or professional work, please cite:
+
+\begin{lstlisting}[language=bash]
+@software{shoaib2025heston,
+  author  = {Shoaib, Muhammad},
+  title   = {Heston Model Calibration Using Numerical Optimisation},
+  year    = {2025},
+  url     = {https://github.com/drmshoaib/heston-model-calibration},
+  license = {MIT}
+}
+\end{lstlisting}
+
+A \texttt{CITATION.cff} file is also provided for automated citation tooling.
+
+\section{Contact}
+
+\textbf{Dr. Muhammad Shoaib}\\
+Email: \href{mailto:safridi@gmail.com}{safridi@gmail.com}\\
+GitHub: \href{https://github.com/drmshoaib}{@drmshoaib}
+
+For technical discussion of the model, calibration methodology, or numerical implementation, feel free to open an issue or get in touch directly.
+
+\end{document}

@@ -82,7 +82,7 @@
   {\end{quote}}
 
 \title{\textbf{Heston Model Calibration}\\
-\large Self-Contained Lecture Notes for Mathematics Graduates}
+\LARGE Lecture Notes }
 \author{Dr. Muhammad Shoaib}
 \date{July 2026}
 
@@ -119,31 +119,97 @@ construct, calibrate and challenge the model responsibly.
 
 \section{What problem are we solving?}
 
-An option market contains many contracts on the same underlying asset. They
-differ by strike price and maturity. A pricing model should explain these
-prices with one coherent set of assumptions. Calibration reverses the usual
-pricing question:
+At a fixed valuation time, an option market contains many contracts written on
+the same \emph{underlying asset}. The underlying is the traded quantity---for
+example, a share or an equity index---whose future value determines the option
+payoff. Contracts differ by their \emph{strike} (the contractual exercise
+price), their \emph{maturity} (the time at which a European option expires) and
+whether they are calls or puts. The market does not normally publish one exact
+value for each contract. It displays a bid price at which someone is willing
+to buy and an ask price at which someone is willing to sell. A mid-price, when
+used, is a constructed target between those two executable quotes.
 
-\begin{center}
-model parameters $\longrightarrow$ option prices
-\qquad becomes \qquad
-observed option prices $\longrightarrow$ fitted model parameters.
-\end{center}
+A model-pricing calculation and a calibration calculation use much of the same
+machinery, but they ask different questions. Figure
+\ref{fig:forward-versus-calibration} makes the direction of information
+explicit.
 
-The Heston model assumes that the asset's instantaneous variance is itself
-random. Its five principal parameters control the current variance, long-run
-variance, rate of mean reversion, volatility of variance and correlation
-between price and variance shocks. Calibration chooses these five values so
-that model prices, or model-implied volatilities, are close to market quotes.
+\begin{figure}[htbp]
+\centering
+\ifhastikz
+\begin{tikzpicture}[
+  flowbox/.style={draw=LectureNavy,rounded corners=2pt,very thick,
+    fill=LectureNavy!4,align=center,minimum height=1.15cm,
+    inner sep=5pt,font=\small},
+  flowarrow/.style={-{Latex[length=2.4mm]},very thick,draw=LectureTeal},
+  every node/.style={font=\small}
+]
+  \node[font=\small\bfseries,anchor=east] at (-0.35,0)
+    {Forward pricing};
+  \node[flowbox,text width=4.3cm] (forwardinput) at (2.65,0)
+    {known model parameters $p$\\plus contract and market inputs $X$};
+  \node[flowbox,text width=3.5cm,right=1.25cm of forwardinput]
+    (forwardoutput) {model price vector $\mathcal P_X(p)$};
+  \draw[flowarrow] (forwardinput)--(forwardoutput);
 
-This apparently simple task contains four distinct mathematical problems:
+  \node[font=\small\bfseries,anchor=east] at (-0.35,-2.05)
+    {Calibration};
+  \node[flowbox,text width=3.65cm] (calinput) at (2.32,-2.05)
+    {observed quotes $C^{\rm mkt}$\\plus fixed choices and inputs $X$};
+  \node[flowbox,text width=2.7cm,right=0.75cm of calinput]
+    (optimiser) {solve a stated\\optimisation problem};
+  \node[flowbox,text width=2.25cm,right=0.75cm of optimiser]
+    (caloutput) {fitted parameters $\widehat p$};
+  \draw[flowarrow] (calinput)--(optimiser);
+  \draw[flowarrow] (optimiser)--(caloutput);
+\end{tikzpicture}
+\else
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.18\textwidth}
+                    >{\raggedright\arraybackslash}p{0.34\textwidth}
+                    c
+                    >{\raggedright\arraybackslash}p{0.30\textwidth}@{}}
+\textbf{Forward pricing} & Known parameters and contract inputs
+& $\longrightarrow$ & Model prices\\[0.8em]
+\textbf{Calibration} & Observed quotes and fixed choices
+& $\longrightarrow$ & Optimisation procedure and fitted parameters\\
+\end{tabular}
+\fi
+\caption{Forward pricing evaluates a specified model. Calibration embeds that
+pricing calculation inside an optimisation procedure. The lower arrow is not
+the mathematical inverse of the upper arrow.}
+\label{fig:forward-versus-calibration}
+\end{figure}
+
+The distinction in the caption is important. In the forward problem, the
+parameter vector and all contract inputs are known, and the desired outputs are
+model values. In calibration, observed quotes are supplied, but parameters are
+not recovered by simply reversing an arrow. One must first decide which quotes
+to include, how to measure pricing errors, which parameter values are
+admissible and which numerical solver and tolerances to use. Different choices
+can produce different fitted parameter vectors from the same raw market
+snapshot.
+
+The Heston model assumes that the asset's \emph{instantaneous variance} is
+itself random. Instantaneous variance is the local squared-volatility rate in
+the model; it is not the variance of a single observed daily return. Heston's
+five fitted quantities control the variance level at the valuation time, its
+long-run level, how quickly it tends to return towards that level, how
+irregularly variance itself moves and how price shocks co-move with variance
+shocks. Strictly speaking, $v_0$ is an initial state rather than a permanent
+structural parameter, but it is included in the calibration vector because it
+is unknown at the valuation time.
+
+Calibration chooses these quantities so that model prices, or model-implied
+volatilities, are close to the selected market targets according to a stated
+loss function. This apparently simple task contains four distinct mathematical
+problems:
 
 \begin{enumerate}
   \item specify a risk-neutral stochastic model for the asset and its variance;
   \item derive a characteristic function for the terminal log return;
   \item recover option prices by numerical Fourier inversion;
   \item solve a constrained, nonlinear and potentially ill-conditioned inverse
-        problem.
+        problem, while recognising that an exact inverse may not exist.
 \end{enumerate}
 
 \subsection{What is data, what is fixed and what is calibrated?}
@@ -181,42 +247,122 @@ prove that the pricing engine represents the stated stochastic model.
 
 \subsection{The forward problem and the inverse problem}
 
-It is useful to write the problem as a mathematical map. Suppose the market
-contains $m$ option quotes. Collect the five Heston parameters in
-$p=(v_0,\kappa,\theta,\sigma,\rho)$ and denote the pricing program by
+We now translate Figure \ref{fig:forward-versus-calibration} into mathematics.
+Suppose the calibration data contain $m$ European call quotes. Quote $i$ has a
+strike $K_i$, maturity $T_i$ and market price $C_i^{\rm mkt}$. It also requires
+the current spot $S_0$ and the interest-rate and dividend inputs appropriate to
+that maturity. To avoid repeatedly listing them, collect all fixed contract and
+market inputs in a symbol $X$. These inputs are held fixed while the Heston
+parameters are varied.
+
+Collect the five fitted Heston quantities in the vector
 \begin{equation}
- \mathcal P:\mathcal A\subset\R^5\longrightarrow\R^m,
+ p=(v_0,\kappa,\theta,\sigma,\rho)\in\mathcal A.
+ \label{eq:early-parameter-vector}
+\end{equation}
+Here $\mathcal A$ denotes the \emph{admissible set}: the collection of parameter
+vectors allowed by the modelling and numerical constraints. For example,
+variances and mean-reversion speeds must be positive and the correlation must
+lie between $-1$ and $1$. Chapter 2 states the complete parameter restrictions
+used in these notes.
+
+For fixed $X$, let $C_i(p;X)$ be the model price of contract $i$. The semicolon
+is a reminder that $p$ is varied during calibration whereas $X$ is not. The
+pricing program can then be regarded as the map
+\begin{equation}
+ \mathcal P_X:\mathcal A\subset\R^5\longrightarrow\R^m,
  \qquad p\longmapsto
- \bigl(C_1(p),\ldots,C_m(p)\bigr),
+ \bigl(C_1(p;X),\ldots,C_m(p;X)\bigr).
  \label{eq:pricing-map}
 \end{equation}
-where $\mathcal A$ is the set of admissible parameter vectors. Pricing is the
-\emph{forward problem}: $p$ is known and $\mathcal P(p)$ is required.
-Calibration is the \emph{inverse problem}: an observed vector
-$C^{\rm mkt}$ is known and we seek a $p$ for which
-$\mathcal P(p)\approx C^{\rm mkt}$.
 
-There are three reasons why the inverse problem is harder.
+Read the notation from left to right. The domain $\mathcal A\subset\R^5$ says
+that the input is an admissible vector of five real numbers. The codomain
+$\R^m$ says that the output is a vector of $m$ real prices. The subscript $X$
+does not denote differentiation; it records which option grid, spot, forward
+and discount inputs define this particular pricing map.
+
+Pricing is the \emph{forward problem}: $p$ and $X$ are known and
+$\mathcal P_X(p)$ is required. Calibration is an \emph{inverse problem}: the
+market vector
+\begin{equation}
+ C^{\rm mkt}
+ =\bigl(C_1^{\rm mkt},\ldots,C_m^{\rm mkt}\bigr)\in\R^m
+ \label{eq:early-market-vector}
+\end{equation}
+is observed and we seek a parameter vector whose model outputs are sufficiently
+close to it. The word ``inverse'' describes the direction of the question; it
+does not imply that a single-valued inverse function $\mathcal P_X^{-1}$
+exists.
+
+There are four reasons why the inverse problem is harder than one evaluation of
+the forward map.
 
 \begin{enumerate}
   \item The equations are nonlinear. Doubling $\sigma$, for example, does not
         double all option prices.
   \item The map need not be one-to-one on the finite set of quoted contracts.
         Different parameter combinations may produce nearly the same prices.
+  \item The market vector need not lie in the range of the Heston pricing map.
+        With more quotes than parameters, there is generally no $p$ that
+        reproduces every price exactly.
   \item Market quotes contain bid--ask uncertainty, stale observations,
         rounding and model error. Exact equality is neither expected nor
         necessarily desirable.
 \end{enumerate}
 
-The final point explains why calibration is posed as an optimisation problem.
-For a chosen residual vector $r(p)$, we minimise
+These points explain why calibration is posed as an optimisation problem. Let
+$w_i>0$ be a chosen weight for quote $i$. A simple weighted price residual is
 \begin{equation}
+ r_i(p)=w_i\bigl(C_i(p;X)-C_i^{\rm mkt}\bigr).
+ \label{eq:early-weighted-residual}
+\end{equation}
+The subtraction measures model minus market. The weight specifies what one unit
+of error means: $w_i=1$ measures raw currency error, while a scale based on
+vega or bid--ask width changes the relative importance of different quotes.
+Chapter 5 develops these choices carefully. For the residual vector
+$r(p)=(r_1(p),\ldots,r_m(p))$, calibration solves
+\begin{equation}
+ \widehat p\in\underset{p\in\mathcal A}{\operatorname{argmin}}
+ \;\mathcal L(p),
+ \qquad
  \mathcal L(p)=\frac12\lVert r(p)\rVert_2^2
  =\frac12\sum_{i=1}^m r_i(p)^2.
  \label{eq:generic-loss-early}
 \end{equation}
-The factor $1/2$ has no effect on the minimiser; it is included because it
-cancels the factor $2$ when the loss is differentiated.
+The notation $\operatorname{argmin}$ means ``the set of inputs at which the
+smallest objective value is attained.'' We write $\widehat p\in\operatorname{argmin}$
+rather than automatically using equality because there can be more than one
+minimiser. A hat marks an estimated or fitted quantity. The Euclidean norm
+satisfies $\lVert r\rVert_2^2=\sum_i r_i^2$. The factor $1/2$ has no effect on
+the minimiser; it is included because it cancels the factor 2 when the loss is
+differentiated.
+
+There is also a useful geometric picture. The set
+\begin{equation}
+ \mathcal M_X=\{\mathcal P_X(p):p\in\mathcal A\}\subset\R^m
+ \label{eq:early-model-set}
+\end{equation}
+contains every price vector the specified Heston implementation can produce on
+the chosen option grid. It is a curved set of dimension at most five inside the
+$m$-dimensional space of possible quote vectors. Near a parameter vector where
+the pricing Jacobian has five independent columns, its local dimension is five;
+if the Jacobian loses rank, some parameter direction is not locally identified.
+Calibration searches for a point on $\mathcal M_X$ that is closest to
+$C^{\rm mkt}$ under the chosen residual scaling. Changing the weights changes
+the meaning of ``closest'' and can therefore change $\widehat p$ even when the
+quotes are unchanged.
+
+\begin{codeconnectionbox}
+The forward map is implemented by repeated calls to
+\texttt{heston\_call\_price} in \texttt{heston/pricing.py}. The functions
+\texttt{objective} and \texttt{calibrate\_scipy} in
+\texttt{heston/calibration.py} construct the inverse problem: every trial
+parameter vector is sent through the pricing code before its residuals are
+returned to the least-squares solver. The executable script
+\texttt{examples/corrected\_end\_to\_end\_calibration.py} shows both directions
+on a small synthetic option surface.
+\end{codeconnectionbox}
 
 \begin{interpretationbox}
 Calibration is not the same as proving that the model is true. It finds the
